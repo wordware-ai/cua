@@ -412,7 +412,9 @@ pub(crate) fn classify_service_error(error_name: Option<&str>, detail: String) -
             | "org.freedesktop.DBus.Error.ServiceUnknown"
             | "org.freedesktop.DBus.Error.UnknownMethod"
             | "org.freedesktop.DBus.Error.UnknownObject"
-            | "org.freedesktop.DBus.Error.UnknownInterface",
+            | "org.freedesktop.DBus.Error.UnknownInterface"
+            // GNOME 50 owns org.freedesktop.ScreenSaver and answers GetActive with this.
+            | "org.freedesktop.DBus.Error.NotSupported",
         ) => ServiceProbe::Unsupported,
         _ => ServiceProbe::Failed(detail),
     }
@@ -1068,6 +1070,7 @@ mod tests {
             "org.freedesktop.DBus.Error.UnknownMethod",
             "org.freedesktop.DBus.Error.UnknownObject",
             "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.NotSupported",
         ] {
             assert_eq!(
                 classify_service_error(Some(name), "err".into()),

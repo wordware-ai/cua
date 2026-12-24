@@ -1682,9 +1682,26 @@ impl DisplayRoute {
             // GNOME, KDE, COSMIC fallback. Asks once and saves the answer; the
             // request has a 30-second deadline, after which X11 is tried.
             DisplayRoute::Portal => portal_route(portal_screenshot::screenshot_via_portal),
-            DisplayRoute::X11Root => crate::capture::screenshot_display_bytes_x11().into(),
+            DisplayRoute::X11Root => {
+                x11_root_capture(is_wayland(), crate::capture::screenshot_display_bytes_x11).into()
+            }
         }
     }
+}
+
+/// The X11 root window. On a native Wayland desktop it holds none of the
+/// desktop and reads as solid black, so there is no picture to give.
+fn x11_root_capture(
+    wayland: bool,
+    capture: impl FnOnce() -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<Vec<u8>> {
+    if wayland {
+        anyhow::bail!(
+            "no screenshot: this Wayland desktop gave no picture. If it asked whether to allow \
+             screenshots, nobody answered; answer it and retry."
+        );
+    }
+    capture()
 }
 
 /// Logical size of an output whose native mode is `mode` under wl_output
@@ -7312,6 +7329,18 @@ mod tests {
             },
         );
         (result, x11_called.get())
+    }
+
+    #[test]
+    fn x11_root_is_no_picture_of_a_wayland_desktop() {
+        let captured = std::cell::Cell::new(false);
+        let capture = || {
+            captured.set(true);
+            Ok(b"x11-root".to_vec())
+        };
+        assert!(x11_root_capture(true, capture).is_err());
+        assert!(!captured.get());
+        assert_eq!(x11_root_capture(false, capture).unwrap(), b"x11-root");
     }
 
     #[test]
