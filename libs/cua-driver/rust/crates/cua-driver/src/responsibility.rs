@@ -10,6 +10,16 @@ unsafe extern "C" {
         attr: *mut libc::posix_spawnattr_t,
         disclaim: libc::c_int,
     ) -> libc::c_int;
+
+    fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
+}
+
+/// The app macOS holds responsible for `pid`: whose permissions it runs with.
+/// None once `pid` is gone.
+#[cfg(target_os = "macos")]
+pub fn responsible_app(pid: libc::pid_t) -> Option<libc::pid_t> {
+    let app = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
+    (app > 0).then_some(app)
 }
 
 #[cfg(target_os = "macos")]

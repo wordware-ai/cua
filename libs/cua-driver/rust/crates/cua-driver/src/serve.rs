@@ -712,7 +712,24 @@ fn authenticate_unix_peer(stream: &tokio::net::UnixStream) -> anyhow::Result<()>
         .peer_cred()
         .map_err(|error| anyhow::anyhow!("read Unix peer credentials: {error}"))?;
     let expected_uid = unsafe { libc::geteuid() };
-    authenticate_unix_uid(expected_uid, credentials.uid())
+    authenticate_unix_uid(expected_uid, credentials.uid())?;
+    #[cfg(target_os = "macos")]
+    if cua_driver_core::embedded_mode() {
+        authenticate_host_app_peer(credentials.pid())?;
+    }
+    Ok(())
+}
+
+/// An embedded daemon runs with its host app's permissions, so it serves only
+/// programs macOS holds that same app responsible for.
+#[cfg(target_os = "macos")]
+fn authenticate_host_app_peer(peer_pid: Option<libc::pid_t>) -> anyhow::Result<()> {
+    let host = crate::responsibility::responsible_app(unsafe { libc::getpid() });
+    let peer = peer_pid.and_then(crate::responsibility::responsible_app);
+    if peer.is_none() || peer != host {
+        anyhow::bail!("reject peer pid {peer_pid:?} of app {peer:?}: the host app is {host:?}");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -834,6 +851,8 @@ fn service_authorization_status(trusted_host_connection: bool) -> serde_json::Va
 
 #[cfg(all(test, unix))]
 mod peer_authentication_tests {
+    #[cfg(target_os = "macos")]
+    use super::authenticate_host_app_peer;
     use super::{
         authenticate_unix_peer, authenticate_unix_uid, history_cli_authentication_path,
         history_relaunch_state_response, shutdown_response, DaemonRequest, ToolObservationOrigin,
@@ -844,6 +863,25 @@ mod peer_authentication_tests {
         let (left, right) = tokio::net::UnixStream::pair().expect("Unix stream pair");
         authenticate_unix_peer(&left).expect("left peer must be current user");
         authenticate_unix_peer(&right).expect("right peer must be current user");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn embedded_peer_of_another_app_is_rejected() {
+        // This process and one it started are the same app's; launchd isn't.
+        authenticate_host_app_peer(Some(std::process::id() as libc::pid_t)).unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let started = authenticate_host_app_peer(Some(child.id() as libc::pid_t));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        started.unwrap();
+        for other in [Some(1), None] {
+            let error = authenticate_host_app_peer(other).unwrap_err();
+            assert!(error.to_string().contains("the host app is"));
+        }
     }
 
     #[test]
