@@ -4076,9 +4076,11 @@ pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> 
     if !shell_dialog::draws_questions() {
         return send(text);
     }
+    shell_dialog::refuse_too_long(text)?;
     let look_and_send = |key: &str| {
-        shell_dialog::refuse_while_asking()?;
-        send(key)
+        send_key_xtest(shell_dialog::name_of(key), &[])?;
+        pause_unless_zero(pacing.gap());
+        Ok(())
     };
     shell_dialog::type_in_parts(text, look_and_send, send)
 }
@@ -4217,6 +4219,29 @@ impl Drop for CapsLockOff<'_> {
     }
 }
 
+/// Move the keyboard to the next button and back, which makes the one a key is
+/// down on forget it (see `shell_dialog::tap`).
+fn tab_there_and_back(conn: &RustConnection, mapping: &GetKeyboardMappingReply) -> Result<()> {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    let code = |name| {
+        char_to_keycode_shift(mapping, key_name_to_keysym(name)?)
+            .map(|(code, _)| code)
+            .ok_or_else(|| anyhow!("this keyboard has no {name}"))
+    };
+    let (tab, shift) = (code("tab")?, code("shift")?);
+    for (kind, kc) in [
+        (KEY_PRESS_EVENT, tab),
+        (KEY_RELEASE_EVENT, tab),
+        (KEY_PRESS_EVENT, shift),
+        (KEY_PRESS_EVENT, tab),
+        (KEY_RELEASE_EVENT, tab),
+        (KEY_RELEASE_EVENT, shift),
+    ] {
+        conn.xtest_fake_input(kind, kc, 0, x11rb::NONE, 0, 0, 0)?;
+    }
+    Ok(())
+}
+
 /// Press a named key (with optional modifiers) into whatever window holds X
 /// keyboard focus, via the XTest extension. This is the REAL-input analogue of
 /// [`send_key`]: XTest events are indistinguishable from physical input, so
@@ -4283,25 +4308,45 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
         None
     };
 
-    shell_dialog::refuse_while_asking()?;
+    // On a desktop that draws its own questions, these answer one that comes up
+    // while they are on their way.
+    const ANSWERS: [u32; 4] = [0x20, 0xFF0D, 0xFF1B, 0xFF8D];
+    let held: Vec<u8> = mod_keycodes.into_iter().chain(auto_shift_kc).collect();
+    let delivered = RefCell::new(Delivered::new(&conn));
     // Press modifiers (+ auto-Shift), tap the key, release in reverse order.
-    let mut delivered = Delivered::new(&conn);
-    for kc in mod_keycodes
-        .iter()
-        .copied()
-        .chain(auto_shift_kc)
-        .chain([keycode])
-    {
-        delivered.press(KEY_PRESS_EVENT, kc, || {
-            conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
-        })?;
+    let press = || -> Result<()> {
+        for &kc in held.iter().chain([&keycode]) {
+            delivered.borrow_mut().press(KEY_PRESS_EVENT, kc, || {
+                conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
+            })?;
+        }
+        // The server has routed the press before we queue its release.
+        conn.get_input_focus()?.reply()?;
+        Ok(())
+    };
+    let let_go = |forget: bool| -> Result<()> {
+        let mut delivered = delivered.borrow_mut();
+        if forget {
+            for &kc in held.iter().rev() {
+                conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)?;
+                delivered.released(KEY_RELEASE_EVENT, kc);
+            }
+            tab_there_and_back(&conn, &mapping)?;
+        }
+        delivered.release_held()?;
+        conn.flush()?;
+        delivered.confirmed();
+        Ok(())
+    };
+    shell_dialog::refuse_while_asking()?;
+    if shell_dialog::draws_questions() && ANSWERS.contains(&keysym) {
+        shell_dialog::tap(press, let_go)?;
+    } else {
+        press()?;
+        hold_unverified_tap(KEY_DELAY_MS);
+        let_go(false)?;
     }
-    // The server has routed the press before we queue its release.
-    conn.get_input_focus()?.reply()?;
-    hold_unverified_tap(KEY_DELAY_MS);
-    delivered.release_held()?;
-    conn.flush()?;
-    delivered.confirmed();
+    drop(delivered);
 
     // Round-trip so the server actually PROCESSES (delivers) the injected XTEST
     // key events before this function returns and drops its short-lived

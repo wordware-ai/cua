@@ -193,6 +193,15 @@ pub(crate) fn looking_budget(text: &str) -> Duration {
     LOOK_BUDGET + (LOOK_ALLOWANCE + ARRIVES).saturating_mul(u32::try_from(keys).unwrap_or(u32::MAX))
 }
 
+/// The name of the key for a part of `text` that could answer a question.
+pub(crate) fn name_of(key: &str) -> &'static str {
+    match key {
+        " " => "space",
+        "\t" => "tab",
+        _ => "return",
+    }
+}
+
 /// Whether the key for `ch` presses a button, or moves to another one.
 fn answers(ch: char) -> bool {
     matches!(ch, '\r' | '\n' | '\t' | ' ')

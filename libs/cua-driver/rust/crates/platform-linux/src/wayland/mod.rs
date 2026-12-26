@@ -4377,14 +4377,7 @@ fn libei_type_text(text: &str) -> anyhow::Result<()> {
         let desktop = libei::check_text(text)?;
         shell_dialog::type_in_parts(
             text,
-            |key| {
-                let name = match key {
-                    " " => "space",
-                    "\t" => "tab",
-                    _ => "return",
-                };
-                libei_press_key(name)
-            },
+            |key| libei_press_key(shell_dialog::name_of(key)),
             |part| libei::type_part(part, desktop),
         )
     } else {
