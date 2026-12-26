@@ -4371,6 +4371,7 @@ fn libei_type_text(text: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     let typed = if shell_dialog::draws_questions() {
+        shell_dialog::refuse_too_long(text).map_err(text_keys::refused)?;
         let desktop = libei::check_text(text)?;
         shell_dialog::type_in_parts(
             text,
@@ -4414,20 +4415,23 @@ fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
     libei_tap(&modifier_codes, keycode)
 }
 
-/// Tap `key` with `modifiers` held, in one go, or as [`shell_dialog::tap`] does
-/// it on a desktop that draws its own questions.
+/// Tap `key` with `modifiers` held, in one go. On a desktop that draws its own
+/// questions, look for one first, and tap a key that could answer it as
+/// [`shell_dialog::tap`] does.
 #[cfg(feature = "portal-input")]
 fn libei_tap(modifiers: &[u32], key: u32) -> anyhow::Result<()> {
+    /// Escape, Return and Space. A Tab or an arrow only moves to another button,
+    /// which it does when it goes down.
+    const ANSWERS: [u32; 3] = [1, 28, 57];
     let down = keys_down(modifiers, key);
     let up = |forget| libei::key_sequence(&keys_up(modifiers, key, forget));
-    let tapped = if shell_dialog::draws_questions() {
-        shell_dialog::tap(
-            || {
-                crate::input::action::admit(|| ())?;
-                libei::key_sequence(&down)
-            },
-            up,
-        )
+    if shell_dialog::draws_questions() {
+        shell_dialog::refuse_while_asking()?;
+        // The look takes time, in which the call may have been given up.
+        crate::input::action::admit(|| ())?;
+    }
+    let tapped = if shell_dialog::draws_questions() && ANSWERS.contains(&key) {
+        shell_dialog::tap(|| libei::key_sequence(&down), up)
     } else {
         libei::key_sequence(&[down, keys_up(modifiers, key, false)].concat())
     };
