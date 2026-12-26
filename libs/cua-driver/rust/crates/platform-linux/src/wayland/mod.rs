@@ -3750,7 +3750,7 @@ pub fn type_text_focused_paced(text: &str, gap: std::time::Duration) -> anyhow::
 
 /// A stop after `done` characters went out. A refusal of the next one loses its
 /// claim that nothing was typed, which held only for that character.
-fn stopped_after(done: usize, total: usize, error: &anyhow::Error) -> anyhow::Error {
+pub(crate) fn stopped_after(done: usize, total: usize, error: &anyhow::Error) -> anyhow::Error {
     let detail = format!("{error:#}");
     let detail = detail
         .strip_suffix(text_keys::NOTHING_TYPED)

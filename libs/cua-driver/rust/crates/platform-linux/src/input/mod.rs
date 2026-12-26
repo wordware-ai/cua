@@ -4069,7 +4069,7 @@ pub fn send_type_text_xtest(text: &str) -> Result<()> {
 /// [`send_type_text_xtest`] with the `delay_ms` contract in `pacing`.
 pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> {
     let (conn, _) = connect_x11_for_input()?;
-    type_text_xtest(&conn, text, pacing)
+    crate::atspi::shell_dialog::type_in_parts(text, |part| type_text_xtest(&conn, part, pacing))
 }
 
 pub(crate) fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Result<()> {
@@ -4272,6 +4272,7 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
         None
     };
 
+    crate::atspi::shell_dialog::refuse_while_asking()?;
     // Press modifiers (+ auto-Shift), tap the key, release in reverse order.
     let mut delivered = Delivered::new(&conn);
     for kc in mod_keycodes

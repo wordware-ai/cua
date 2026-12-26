@@ -219,7 +219,7 @@ macro_rules! dlog {
 }
 
 /// Shared multi-threaded Tokio runtime for the blocking AT-SPI entry points.
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(super) fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -236,7 +236,7 @@ static SHARED_CONNECTION: tokio::sync::OnceCell<AccessibilityConnection> =
 /// Keep one AT-SPI connection and registry registration alive for the daemon
 /// lifetime. WebKitGTK only publishes its WebProcess accessibility subtree
 /// while the registry reports an interested listener.
-async fn shared_connection() -> Result<&'static AccessibilityConnection> {
+pub(super) async fn shared_connection() -> Result<&'static AccessibilityConnection> {
     SHARED_CONNECTION
         .get_or_try_init(|| async {
             let conn = connect_accessibility_bus()

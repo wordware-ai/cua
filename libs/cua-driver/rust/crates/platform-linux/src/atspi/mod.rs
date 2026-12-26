@@ -16,6 +16,7 @@ use self::snapshot as cache;
 use anyhow::Result;
 
 pub mod native;
+pub(crate) mod shell_dialog;
 pub mod snapshot;
 pub use native::ensure_listener_active;
 pub use native::InputMayHaveLanded;

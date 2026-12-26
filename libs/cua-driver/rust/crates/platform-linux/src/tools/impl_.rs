@@ -1356,7 +1356,9 @@ pub(crate) fn text_typing_budget(text: &str) -> std::time::Duration {
     } else {
         crate::x11_text_plan::x11_text_pacing(text)
     };
-    typing_budget(text.chars().count(), crate::wayland::niri::is_session()) + extra
+    typing_budget(text.chars().count(), crate::wayland::niri::is_session())
+        + extra
+        + crate::atspi::shell_dialog::looking_budget(text)
 }
 
 #[cfg(test)]
