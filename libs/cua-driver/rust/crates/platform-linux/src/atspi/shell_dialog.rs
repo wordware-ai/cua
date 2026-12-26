@@ -413,7 +413,7 @@ mod tests {
     fn holds_a_key() {
         let down = key_down();
         eprintln!("down");
-        runtime().block_on(tokio::time::sleep(Duration::from_millis(500)));
+        runtime().block_on(async { tokio::time::sleep(Duration::from_millis(500)).await });
         eprintln!("up");
         drop(down);
         std::thread::sleep(Duration::from_secs(20));
