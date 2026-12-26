@@ -4371,7 +4371,7 @@ fn libei_type_text(text: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     let typed = if shell_dialog::draws_questions() {
-        libei::check_text(text)?;
+        let desktop = libei::check_text(text)?;
         shell_dialog::type_in_parts(
             text,
             |key| {
@@ -4382,7 +4382,7 @@ fn libei_type_text(text: &str) -> anyhow::Result<()> {
                 };
                 libei_press_key(name)
             },
-            libei::type_text,
+            |part| libei::type_part(part, desktop),
         )
     } else {
         libei::type_text(text)

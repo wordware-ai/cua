@@ -179,7 +179,18 @@ fn tx() -> anyhow::Result<&'static Sender<Cmd>> {
 const REPLY_WAIT: Duration = Duration::from_secs(20);
 const NOT_READY: &str = "libei input backend did not become ready within 20s; the desktop portal may be waiting for Remote Desktop consent or its EIS session may be wedged";
 
+/// Ends the worker's wait for EIS, so it takes up a command at once instead of at
+/// its next poll.
+static WAKE: OnceLock<calloop::ping::Ping> = OnceLock::new();
+
+fn wake() {
+    if let Some(ping) = WAKE.get() {
+        ping.ping();
+    }
+}
+
 fn wait_for_reply(rx: Receiver<anyhow::Result<()>>) -> anyhow::Result<()> {
+    wake();
     rx.recv_timeout(REPLY_WAIT).map_err(|error| match error {
         crossbeam_channel::RecvTimeoutError::Timeout => anyhow::anyhow!(NOT_READY),
         crossbeam_channel::RecvTimeoutError::Disconnected => {
@@ -234,6 +245,7 @@ fn wait_for_text(
     ticket: &TextTicket,
     wait: Duration,
 ) -> anyhow::Result<()> {
+    wake();
     let mut seen = ticket.progress();
     loop {
         match rx.recv_timeout(wait) {
@@ -365,18 +377,25 @@ pub fn type_text(text: &str) -> anyhow::Result<()> {
 }
 
 /// Whether [`type_text`] can type all of `text`, for a caller that sends it in
-/// parts: the refusal it would get, with nothing typed.
-pub fn check_text(text: &str) -> anyhow::Result<()> {
+/// parts: the refusal it would get, with nothing typed, or what [`type_part`]
+/// goes by.
+pub fn check_text(text: &str) -> anyhow::Result<DesktopFacts> {
     ensure_started()?;
+    let desktop = DesktopFacts::read();
     let (tx_r, rx_r) = bounded(1);
     tx()?
         .send(Cmd::CheckText {
             text: text.to_string(),
-            desktop: DesktopFacts::read(),
+            desktop,
             reply: tx_r,
         })
         .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
-    wait_for_reply(rx_r)
+    wait_for_reply(rx_r).map(|()| desktop)
+}
+
+/// Type a part of a text that [`check_text`] took.
+pub fn type_part(text: &str, desktop: DesktopFacts) -> anyhow::Result<()> {
+    send_text(tx()?, text, desktop, REPLY_WAIT)
 }
 
 fn send_text(
@@ -402,7 +421,7 @@ fn send_text(
 /// What decides how a text goes out that EIS doesn't say, read by the caller so a
 /// slow answer can't stall the worker.
 #[derive(Clone, Copy, Debug, Default)]
-struct DesktopFacts {
+pub struct DesktopFacts {
     /// Whether an X11 app has or may have keyboard focus.
     x11_app_may_have_focus: bool,
     /// The active layout, from the compositor itself.
@@ -692,6 +711,12 @@ fn run_calloop(context: reis::ei::Context, rx: Receiver<Cmd>) -> anyhow::Result<
             state.handle_eis_readable(unsafe { ctx.get_mut() })
         })
         .map_err(|e| anyhow::anyhow!("calloop insert_source(eis) failed: {e}"))?;
+
+    let (ping, woken) = calloop::ping::make_ping()?;
+    handle
+        .insert_source(woken, |(), &mut (), _| {})
+        .map_err(|e| anyhow::anyhow!("calloop insert_source(wake) failed: {e}"))?;
+    let _ = WAKE.set(ping);
 
     let mut state = EisState::default();
 
