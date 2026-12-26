@@ -4287,6 +4287,7 @@ fn libei_click_with(
 /// `(0, 0)` is a real pixel of the screenshot, not "the output centre".
 #[cfg(feature = "portal-input")]
 fn libei_click_point(x: i32, y: i32, count: u32, button: u8) -> anyhow::Result<()> {
+    look_for_a_question()?;
     let btn = cua_button_to_libei(button);
     libei::move_absolute(x as f64, y as f64)?;
     for i in 0..count.max(1) {
@@ -4335,6 +4336,7 @@ fn libei_drag(
     duration_ms: u64,
     button: u8,
 ) -> anyhow::Result<()> {
+    look_for_a_question()?;
     // ei_button exposes separate Press/Released states, so the libei worker can
     // hold the button across the interpolated motion — a genuine
     // press→move→release drag.
@@ -4415,6 +4417,18 @@ fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
     libei_tap(&modifier_codes, keycode)
 }
 
+/// Errors while the desktop asks the person something itself, before input that
+/// could answer it.
+#[cfg(feature = "portal-input")]
+fn look_for_a_question() -> anyhow::Result<()> {
+    if shell_dialog::draws_questions() {
+        shell_dialog::refuse_while_asking()?;
+        // The look takes time, in which the call may have been given up.
+        crate::input::action::admit(|| ())?;
+    }
+    Ok(())
+}
+
 /// Tap `key` with `modifiers` held, in one go. On a desktop that draws its own
 /// questions, look for one first, and tap a key that could answer it as
 /// [`shell_dialog::tap`] does.
@@ -4425,11 +4439,7 @@ fn libei_tap(modifiers: &[u32], key: u32) -> anyhow::Result<()> {
     const ANSWERS: [u32; 3] = [1, 28, 57];
     let down = keys_down(modifiers, key);
     let up = |forget| libei::key_sequence(&keys_up(modifiers, key, forget));
-    if shell_dialog::draws_questions() {
-        shell_dialog::refuse_while_asking()?;
-        // The look takes time, in which the call may have been given up.
-        crate::input::action::admit(|| ())?;
-    }
+    look_for_a_question()?;
     let tapped = if shell_dialog::draws_questions() && ANSWERS.contains(&key) {
         shell_dialog::tap(|| libei::key_sequence(&down), up)
     } else {

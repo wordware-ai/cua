@@ -2917,6 +2917,7 @@ pub fn send_virtual_pointer_click(
     cursor_id: &str,
     click: &VirtualPointerClick,
 ) -> Result<PointerEffect> {
+    shell_dialog::refuse_while_asking()?;
     let _op = mpx_op_guard(cursor_id);
     let display = open_display()?;
     supports_parallel_pointer_injection(display)?;
@@ -3014,6 +3015,7 @@ pub fn send_virtual_pointer_drag(
     cursor_id: &str,
     drag: &VirtualPointerDrag,
 ) -> Result<PointerEffect> {
+    shell_dialog::refuse_while_asking()?;
     let _op = mpx_op_guard(cursor_id);
     let display = open_display()?;
     supports_parallel_pointer_injection(display)?;
@@ -4345,6 +4347,7 @@ pub fn send_click_xtest_desktop_with_modifiers(
     modifiers: &[&str],
 ) -> Result<()> {
     use x11rb::protocol::xtest::ConnectionExt as _;
+    shell_dialog::refuse_while_asking()?;
     let (conn, screen_num) = connect_x11_for_input()?;
     let root = conn.setup().roots[screen_num].root;
     let mut mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
@@ -4456,6 +4459,7 @@ pub fn send_drag_xtest_desktop_with_modifiers(
     modifiers: &[&str],
 ) -> Result<()> {
     use x11rb::protocol::xtest::ConnectionExt as _;
+    shell_dialog::refuse_while_asking()?;
     let (conn, screen_num) = connect_x11_for_input()?;
     let root = conn.setup().roots[screen_num].root;
     let mut mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;

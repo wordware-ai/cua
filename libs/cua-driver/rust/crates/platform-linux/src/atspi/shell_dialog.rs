@@ -2,10 +2,10 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! What GNOME Shell and Cinnamon ask the person themselves: whether an app may
-//! do something, or for a password. They draw it inside the compositor, so it
-//! is in no window list, and it has the keyboard while it is up. A Return, a
-//! Space or a Tab meant for something else would answer it, or move it to the
-//! button that says yes.
+//! do something, for a password, or whether to end an app that is not responding.
+//! They draw it inside the compositor, so it is in no window list, and it has the
+//! keyboard while it is up. A Return, a Space or a Tab meant for something else
+//! would answer it, or move it to the button that says yes; so would a click on it.
 //!
 //! Input goes to whatever has the keyboard when it arrives, so a look at the
 //! shell's accessibility tree before such a key isn't enough: a question can
@@ -18,15 +18,18 @@ use std::sync::{MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
+use atspi::proxy::accessible::AccessibleProxy;
+use futures_util::future::try_join_all;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Mutex;
-use zbus::{names::BusName, zvariant::OwnedObjectPath};
+use zbus::{names::BusName, proxy::CacheProperties, zvariant::OwnedObjectPath};
 
 use super::native::{runtime, shared_connection};
 use crate::wayland::with_line_feeds;
 
 /// The desktops that draw their own questions, by their process. Sauna looks for
-/// the same ones, by the same rule (SHELLS in its src/lib/cua-guard-linux.ts).
+/// the same ones (SHELLS in its src/lib/cua-guard-linux.ts), but leaves an app
+/// that is not responding to this.
 const SHELLS: [&str; 2] = ["gnome-shell", "cinnamon"];
 
 /// How long a shell has to answer one look.
@@ -225,7 +228,7 @@ fn shell_of(pid: u32) -> Option<&'static str> {
     SHELLS.into_iter().find(|shell| *shell == comm.trim())
 }
 
-/// Whether `shell` shows a dialog or a password box, if it says so within `budget`.
+/// Whether `shell` asks the person something, if it says so within `budget`.
 fn look(shell: &'static str, budget: Duration) -> Result<bool> {
     /// Its names on the accessibility bus, until one stops answering.
     static NAMES: Mutex<Vec<String>> = Mutex::const_new(Vec::new());
@@ -237,7 +240,7 @@ fn look(shell: &'static str, budget: Duration) -> Result<bool> {
                 *names = names_of(bus, shell).await?;
             }
             for name in names.clone() {
-                match shows_dialog(bus, &name).await {
+                match asks(bus, &name).await {
                     Ok(false) => {}
                     Ok(true) => return Ok(true),
                     Err(error) => {
@@ -276,22 +279,55 @@ async fn names_of(bus: &zbus::Connection, shell: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// `Collection.GetMatches` for the first dialog or password box on the screen,
-/// however deep. States and roles go as sets of bits, which the `atspi` crate's
-/// `ObjectMatchRule` doesn't do for roles.
-async fn shows_dialog(bus: &zbus::Connection, name: &str) -> Result<bool> {
+/// An accessible: its connection's name on the bus, and its path there.
+type Node = (String, String);
+
+/// Whether a shell shows a dialog or a password box, or asks whether to end an
+/// app that is not responding.
+async fn asks(bus: &zbus::Connection, name: &str) -> Result<bool> {
+    const DIALOG: u32 = 16;
+    const PASSWORD_TEXT: u32 = 40;
+    const BUTTON: u32 = 43;
+    let (dialogs, buttons) = futures_util::try_join!(
+        showing(bus, name, &[DIALOG, PASSWORD_TEXT], 1),
+        showing(bus, name, &[BUTTON], 0),
+    )?;
+    if !dialogs.is_empty() {
+        return Ok(true);
+    }
+    let on_apps = try_join_all(buttons.iter().map(|button| async move {
+        match is_on_an_app(bus, button).await {
+            Err(error) if is_gone(&error) => Ok(false),
+            said => said,
+        }
+    }))
+    .await?;
+    Ok(on_apps.contains(&true))
+}
+
+/// `Collection.GetMatches` for what is on the screen in one of `roles`, however
+/// deep: the first `most`, or all for 0. States and roles go as sets of bits,
+/// which the `atspi` crate's `ObjectMatchRule` doesn't do for roles.
+async fn showing(
+    bus: &zbus::Connection,
+    name: &str,
+    roles: &[u32],
+    most: i32,
+) -> Result<Vec<Node>> {
     const ALL: i32 = 1;
     const ANY: i32 = 2;
     const SHOWING: u32 = 25;
-    const DIALOG: u32 = 16;
-    const PASSWORD_TEXT: u32 = 40;
     const CANONICAL: u32 = 1;
+    let mut any_of = vec![0i32; 4];
+    for role in roles {
+        any_of[(role / 32) as usize] |= 1 << (role % 32);
+    }
     let rule = (
         vec![1i32 << SHOWING, 0],
         ALL,
         HashMap::<&str, &str>::new(),
         ALL,
-        vec![1i32 << DIALOG, 1i32 << (PASSWORD_TEXT - 32), 0, 0],
+        any_of,
         ANY,
         Vec::<&str>::new(),
         ALL,
@@ -303,17 +339,82 @@ async fn shows_dialog(bus: &zbus::Connection, name: &str) -> Result<bool> {
             "/org/a11y/atspi/accessible/root",
             Some("org.a11y.atspi.Collection"),
             "GetMatches",
-            &(rule, CANONICAL, 1i32, true),
+            &(rule, CANONICAL, most, true),
         )
         .await?;
     let found: Vec<(String, OwnedObjectPath)> = reply.body().deserialize()?;
-    Ok(!found.is_empty())
+    Ok(found
+        .into_iter()
+        .map(|(name, path)| (name, path.to_string()))
+        .collect())
+}
+
+/// Whether `button` is one of the two under "… Is Not Responding", which end the
+/// app or wait for it. The shell draws those on the app's own window, says nowhere
+/// that they are a dialog, and has their words in the person's language. What tells
+/// them from its other buttons is how its dialog.js lays a dialog out: a box of
+/// two, what it says, which begins with a label, and a row of buttons.
+async fn is_on_an_app(bus: &zbus::Connection, button: &Node) -> zbus::Result<bool> {
+    let Some(row) = node(&accessible(bus, button).await?.parent().await?) else {
+        return Ok(false);
+    };
+    let row = accessible(bus, &row).await?;
+    if row.get_index_in_parent().await? != 1 {
+        return Ok(false);
+    }
+    let Some(dialog) = node(&row.parent().await?) else {
+        return Ok(false);
+    };
+    let mut at = accessible(bus, &dialog).await?;
+    if at.child_count().await? != 2 {
+        return Ok(false);
+    }
+    // What it says, in it the message, and in that the title.
+    for _ in 0..3 {
+        let Some(first) = node(&at.get_child_at_index(0).await?) else {
+            return Ok(false);
+        };
+        at = accessible(bus, &first).await?;
+    }
+    Ok(at.get_role().await? == atspi::Role::Label)
+}
+
+/// None for none: a parent or child that isn't there has no name.
+fn node(found: &atspi::ObjectRefOwned) -> Option<Node> {
+    Some((
+        found.name_as_str()?.to_owned(),
+        found.path_as_str().to_owned(),
+    ))
+}
+
+async fn accessible<'a>(
+    bus: &'a zbus::Connection,
+    (name, path): &Node,
+) -> zbus::Result<AccessibleProxy<'a>> {
+    AccessibleProxy::builder(bus)
+        .cache_properties(CacheProperties::No)
+        .destination(name.clone())?
+        .path(path.clone())?
+        .build()
+        .await
+}
+
+/// Whether what was asked about has left the screen meanwhile.
+fn is_gone(error: &zbus::Error) -> bool {
+    match error {
+        zbus::Error::MethodError(name, ..) => {
+            name.as_str() == "org.freedesktop.DBus.Error.UnknownObject"
+        }
+        zbus::Error::FDO(error) => matches!(**error, zbus::fdo::Error::UnknownObject(_)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
 
     #[test]
     fn each_key_that_could_answer_is_a_part() {
@@ -445,5 +546,201 @@ mod tests {
         assert!(refuse_too_long(&"word\r\n".repeat(MOST_KEYS)).is_ok());
         let error = refuse_too_long(&"word ".repeat(MOST_KEYS + 1)).unwrap_err();
         assert!(error.to_string().contains("at most 900"), "{error}");
+    }
+
+    /// One accessible of a fake shell: its role, and the others by their number.
+    struct Fake {
+        role: u32,
+        parent: Option<usize>,
+        index: i32,
+        children: Vec<usize>,
+        bus: Arc<OnceLock<String>>,
+    }
+
+    impl Fake {
+        fn at(&self, number: Option<usize>) -> (String, OwnedObjectPath) {
+            let (name, path) = match number {
+                Some(n) => (self.bus.get().unwrap().clone(), fake_path(n)),
+                None => (String::new(), "/org/a11y/atspi/null".to_owned()),
+            };
+            (name, path.try_into().unwrap())
+        }
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Fake {
+        #[zbus(property)]
+        fn parent(&self) -> (String, OwnedObjectPath) {
+            self.at(self.parent)
+        }
+        #[zbus(property)]
+        fn child_count(&self) -> i32 {
+            self.children.len() as i32
+        }
+        fn get_child_at_index(&self, index: i32) -> (String, OwnedObjectPath) {
+            self.at(self.children.get(index as usize).copied())
+        }
+        fn get_index_in_parent(&self) -> i32 {
+            self.index
+        }
+        fn get_role(&self) -> u32 {
+            self.role
+        }
+    }
+
+    /// The fake shell's root, which finds its accessibles by role.
+    struct Found(Vec<u32>, Arc<OnceLock<String>>);
+
+    type Rule = (
+        Vec<i32>,
+        i32,
+        HashMap<String, String>,
+        i32,
+        Vec<i32>,
+        i32,
+        Vec<String>,
+        i32,
+        bool,
+    );
+
+    #[zbus::interface(name = "org.a11y.atspi.Collection")]
+    impl Found {
+        fn get_matches(
+            &self,
+            rule: Rule,
+            _sort: u32,
+            most: i32,
+            _traverse: bool,
+        ) -> Vec<(String, OwnedObjectPath)> {
+            let most = if most == 0 { usize::MAX } else { most as usize };
+            let wanted = |role: u32| rule.4[(role / 32) as usize] & (1 << (role % 32)) != 0;
+            self.0
+                .iter()
+                .enumerate()
+                .filter(|(_, &role)| wanted(role))
+                .map(|(n, _)| {
+                    (
+                        self.1.get().unwrap().clone(),
+                        fake_path(n).try_into().unwrap(),
+                    )
+                })
+                .take(most)
+                .collect()
+        }
+    }
+
+    fn fake_path(number: usize) -> String {
+        format!("/org/a11y/atspi/accessible/{number}")
+    }
+
+    /// Whether a shell with these accessibles asks something, each given as its
+    /// parent's number and its role. `None` without a dbus-daemon.
+    fn asks_with(tree: &[(usize, u32)]) -> Option<bool> {
+        use std::io::BufRead;
+        struct Daemon(std::process::Child);
+        impl Drop for Daemon {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut daemon = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map(Daemon)
+            .ok()?;
+        let mut address = String::new();
+        std::io::BufReader::new(daemon.0.stdout.take()?)
+            .read_line(&mut address)
+            .ok()?;
+        let address = address.trim();
+        if address.is_empty() {
+            return None;
+        }
+        let bus = Arc::new(OnceLock::new());
+        let children =
+            |of: usize| -> Vec<usize> { (1..tree.len()).filter(|&n| tree[n].0 == of).collect() };
+        runtime().block_on(async {
+            let shell = zbus::connection::Builder::address(address)
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let name = shell.unique_name().unwrap().to_string();
+            bus.set(name.clone()).unwrap();
+            let serve = shell.object_server();
+            for (n, &(parent, role)) in tree.iter().enumerate() {
+                let parent = (n > 0).then_some(parent);
+                let index = parent.map_or(0, |p| {
+                    children(p).iter().position(|&child| child == n).unwrap()
+                });
+                let fake = Fake {
+                    role,
+                    parent,
+                    index: index as i32,
+                    children: children(n),
+                    bus: bus.clone(),
+                };
+                serve.at(fake_path(n), fake).await.unwrap();
+            }
+            let roles = tree.iter().map(|&(_, role)| role).collect();
+            serve
+                .at("/org/a11y/atspi/accessible/root", Found(roles, bus.clone()))
+                .await
+                .unwrap();
+            let client = zbus::connection::Builder::address(address)
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            Some(asks(&client, &name).await.unwrap())
+        })
+    }
+
+    /// GNOME Shell 50's tree with an app that stopped answering, as it was read,
+    /// down to what matters: the question is on the app's window, in the window
+    /// group, and the dock and the top bar have buttons of their own.
+    #[test]
+    fn an_app_that_is_not_responding_is_a_question() {
+        const STAGE: u32 = 69;
+        const PANEL: u32 = 39;
+        const LABEL: u32 = 29;
+        const BUTTON: u32 = 43;
+        const DIALOG: u32 = 16;
+        let desktop = [
+            (0, STAGE),
+            (0, PANEL),  // 1: the window group
+            (1, PANEL),  // 2: the app's window
+            (2, PANEL),  // 3: what the app draws in it
+            (0, PANEL),  // 4: the dock, a box of two
+            (4, PANEL),  // 5
+            (4, PANEL),  // 6: its second one has a button, and its first no words
+            (6, BUTTON), // 7
+            (0, PANEL),  // 8: a notification, words and a button in one row
+            (8, LABEL),  // 9
+            (8, BUTTON), // 10
+        ];
+        let question = [
+            (2, PANEL),   // 11: over the window
+            (11, PANEL),  // 12: the dialog, a box of two
+            (12, PANEL),  // 13: what it says
+            (13, PANEL),  // 14
+            (14, LABEL),  // 15: the title
+            (14, LABEL),  // 16
+            (12, PANEL),  // 17: the row of buttons
+            (17, BUTTON), // 18: Force Quit
+            (17, BUTTON), // 19: Wait
+        ];
+        let Some(quiet) = asks_with(&desktop) else {
+            eprintln!("skipping: no dbus-daemon");
+            return;
+        };
+        assert!(!quiet);
+        assert_eq!(asks_with(&[&desktop[..], &question].concat()), Some(true));
+        assert_eq!(
+            asks_with(&[&desktop[..], &[(0, DIALOG)]].concat()),
+            Some(true)
+        );
     }
 }
