@@ -11,6 +11,8 @@ use core_graphics::{
 };
 use foreign_types::ForeignType;
 
+use super::key_guard;
+
 const SCREEN_SHARING_BUNDLE_ID: &str = "com.apple.ScreenSharing";
 const SHIFT_KEY_CODE: u16 = 56;
 
@@ -170,13 +172,7 @@ pub fn press_key_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
             continue;
         }
         active_flags |= modifier_flag;
-        if let Err(error) = post_global_key(
-            &source,
-            modifier_code,
-            true,
-            active_flags,
-            CGEventTapLocation::HID,
-        ) {
+        if let Err(error) = post_global_key(&source, modifier_code, true, active_flags) {
             release_global_modifiers(
                 &source,
                 &pressed_modifiers,
@@ -190,21 +186,9 @@ pub fn press_key_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     }
 
     let result = (|| {
-        post_global_key(
-            &source,
-            key_code,
-            true,
-            active_flags,
-            CGEventTapLocation::HID,
-        )?;
+        post_global_key(&source, key_code, true, active_flags)?;
         std::thread::sleep(std::time::Duration::from_millis(8));
-        post_global_key(
-            &source,
-            key_code,
-            false,
-            active_flags,
-            CGEventTapLocation::HID,
-        )
+        post_global_key(&source, key_code, false, active_flags)
     })();
 
     release_global_modifiers(
@@ -244,13 +228,7 @@ pub(super) fn with_global_modifier_keys<T>(
             continue;
         }
         active_flags |= flag;
-        if let Err(error) = post_global_key(
-            &source,
-            key_code,
-            true,
-            active_flags,
-            CGEventTapLocation::HID,
-        ) {
+        if let Err(error) = post_global_key(&source, key_code, true, active_flags) {
             release_global_modifiers(&source, &pressed, active_flags, CGEventTapLocation::HID);
             return Err(error);
         }
@@ -268,13 +246,11 @@ fn post_global_key(
     key_code: u16,
     key_down: bool,
     flags: CGEventFlags,
-    tap: core_graphics::event::CGEventTapLocation,
 ) -> anyhow::Result<()> {
     let event = CGEvent::new_keyboard_event(source.clone(), key_code, key_down)
         .map_err(|_| anyhow::anyhow!("CGEvent keyboard event creation failed"))?;
     event.set_flags(flags);
-    event.post(tap);
-    Ok(())
+    key_guard::post(&event, presses_a_button(key_code))
 }
 
 fn release_global_modifiers(
@@ -361,23 +337,22 @@ fn release_pid_modifiers(
 /// queue. This is the desktop-scope counterpart to PID-routed `type_text` and
 /// mirrors computer-server's frontmost pynput typing behavior.
 pub fn type_text_global(text: &str, inter_char_delay_ms: u64) -> anyhow::Result<()> {
-    use core_graphics::event::CGEventTapLocation;
-
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
-    for ch in text.chars() {
+    for (typed, ch) in text.chars().enumerate() {
         let value = ch.to_string();
         let down = CGEvent::new_keyboard_event(source.clone(), 0, true)
             .map_err(|_| anyhow::anyhow!("CGEvent keyboard down failed"))?;
         down.set_string(&value);
         down.set_flags(CGEventFlags::CGEventFlagNull);
-        down.post(CGEventTapLocation::HID);
+        let answers = matches!(ch, '\r' | '\n' | ' ');
+        key_guard::post(&down, answers).map_err(|error| stopped_after(typed, text, error))?;
         std::thread::sleep(std::time::Duration::from_millis(8));
         let up = CGEvent::new_keyboard_event(source.clone(), 0, false)
             .map_err(|_| anyhow::anyhow!("CGEvent keyboard up failed"))?;
         up.set_string(&value);
         up.set_flags(CGEventFlags::CGEventFlagNull);
-        up.post(CGEventTapLocation::HID);
+        key_guard::post(&up, answers)?;
         std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms.max(8)));
     }
     Ok(())
@@ -392,23 +367,21 @@ pub fn type_text_global(text: &str, inter_char_delay_ms: u64) -> anyhow::Result<
 /// payload carried by keycode 0, so the ordinary text synthesis path cannot be
 /// used for them.
 pub fn type_text_physical_global(text: &str, inter_char_delay_ms: u64) -> anyhow::Result<()> {
-    use core_graphics::event::CGEventTapLocation;
-
     // Validate the complete payload before posting its first event. A string
     // containing an unsupported character must fail without partially typing.
     let event_groups = text
         .chars()
         .map(physical_text_events)
         .collect::<anyhow::Result<Vec<_>>>()?;
-    for events in event_groups {
+    for (typed, events) in event_groups.into_iter().enumerate() {
         let native_events = events
             .iter()
-            .map(|event| create_bare_keyboard_event(event.key_code, event.key_down))
+            .map(|event| {
+                let native = create_bare_keyboard_event(event.key_code, event.key_down)?;
+                Ok((event.key_code, native))
+            })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        for cg_event in native_events {
-            cg_event.post(CGEventTapLocation::HID);
-            std::thread::sleep(std::time::Duration::from_millis(8));
-        }
+        post_transitions(&native_events).map_err(|error| stopped_after(typed, text, error))?;
         if inter_char_delay_ms > 8 {
             std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms - 8));
         }
@@ -428,8 +401,6 @@ pub fn type_text_physical_global(text: &str, inter_char_delay_ms: u64) -> anyhow
 /// Remote-input clients such as Screen Sharing re-derive modifiers from the
 /// keycode transitions and ignore the flags, so both consumers are served.
 pub fn press_key_bare_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
-    use core_graphics::event::CGEventTapLocation;
-
     let key_code = key_name_to_code(key)?;
     let mut modifier_keys = Vec::new();
     for modifier in modifiers {
@@ -446,14 +417,33 @@ pub fn press_key_bare_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()
         .map(|(code, down, flags)| {
             let event = create_bare_keyboard_event(code, down)?;
             event.set_flags(flags);
-            Ok(event)
+            Ok((code, event))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    for event in events {
-        event.post(CGEventTapLocation::HID);
+    post_transitions(&events)
+}
+
+/// Post each transition, with its key code, on the global HID queue. The ones
+/// after a key that was held back still go out: they let go of its modifiers.
+fn post_transitions(transitions: &[(u16, CGEvent)]) -> anyhow::Result<()> {
+    let mut result = Ok(());
+    for (key_code, event) in transitions {
+        result = result.and(key_guard::post(event, presses_a_button(*key_code)));
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
-    Ok(())
+    result
+}
+
+/// Whether a key can press a button: Return, Enter and Space.
+fn presses_a_button(key_code: u16) -> bool {
+    matches!(key_code, 36 | 76 | 49)
+}
+
+fn stopped_after(typed: usize, text: &str, error: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "typing stopped after {typed} of {} characters: {error}",
+        text.chars().count()
+    )
 }
 
 /// The chord's transitions with the flags each one carries. A modifier's own
