@@ -7,18 +7,23 @@
 //! Space or a Tab meant for something else would answer it, or move it to the
 //! button that says yes.
 //!
-//! Input goes to whatever has the keyboard, so each such key gets a look at the
-//! shell's accessibility tree right before it goes out.
+//! Input goes to whatever has the keyboard when it arrives, so a look at the
+//! shell's accessibility tree before such a key isn't enough: a question can
+//! come up while the key is on its way. The shell's buttons act when a key is
+//! let go, and only if it went down on them, so [`tap`] looks again while the
+//! key is down.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{MutexGuard, Once, OnceLock, PoisonError};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Mutex;
 use zbus::{names::BusName, zvariant::OwnedObjectPath};
 
 use super::native::{runtime, shared_connection};
+use crate::wayland::with_line_feeds;
 
 /// The desktops that draw their own questions, by their process.
 const SHELLS: [&str; 2] = ["gnome-shell", "cinnamon"];
@@ -26,9 +31,18 @@ const SHELLS: [&str; 2] = ["gnome-shell", "cinnamon"];
 /// How long a shell has to answer one look.
 const LOOK_BUDGET: Duration = Duration::from_millis(1500);
 
-/// What one look adds to the time a text may take. Most take a few
+/// How long a key can take to reach what has the keyboard once the compositor
+/// has it: the shell hands keys out when it draws, so a few frames.
+const ARRIVES: Duration = Duration::from_millis(50);
+
+/// What the looks at one key add to the time a text may take. Most take a few
 /// milliseconds.
 const LOOK_ALLOWANCE: Duration = Duration::from_millis(100);
+
+/// Whether this desktop draws its own questions.
+pub(crate) fn draws_questions() -> bool {
+    session_shell().is_some()
+}
 
 /// Errors while the session's shell asks the person something, and when that
 /// can't be told. Always fine on a desktop whose questions are windows.
@@ -46,25 +60,65 @@ pub(crate) fn refuse_while_asking() -> Result<()> {
     }
 }
 
-/// Hand `text` to `send` in parts, each with a look right before the key in it
-/// that could answer a question.
-pub(crate) fn type_in_parts(text: &str, mut send: impl FnMut(&str) -> Result<()>) -> Result<()> {
-    if session_shell().is_none() {
-        return send(text);
-    }
-    send_parts(text, refuse_while_asking, send)
+/// Tap a key that could answer a question: `press` it, then `let_go` of it. A
+/// question that comes up meanwhile gets nothing: `let_go(true)` makes its button
+/// forget the press first.
+pub(crate) fn tap(
+    press: impl FnOnce() -> Result<()>,
+    let_go: impl FnOnce(bool) -> Result<()>,
+) -> Result<()> {
+    let _down = key_down();
+    tap_between_looks(refuse_while_asking, press, let_go)
 }
 
-fn send_parts(
+fn tap_between_looks(
+    look: impl Fn() -> Result<()>,
+    press: impl FnOnce() -> Result<()>,
+    let_go: impl FnOnce(bool) -> Result<()>,
+) -> Result<()> {
+    look()?;
+    let pressed = press().and_then(|()| {
+        std::thread::sleep(ARRIVES);
+        look()
+    });
+    let up = let_go(pressed.is_err());
+    pressed.and(up)
+}
+
+/// Held while a key is down. The compositor lets a client's keys go when it
+/// ends, which a question's button takes for its answer, so a SIGTERM ends the
+/// driver between keys.
+fn key_down() -> MutexGuard<'static, ()> {
+    static KEY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static ENDS_BETWEEN_KEYS: Once = Once::new();
+    let hold = || KEY.lock().unwrap_or_else(PoisonError::into_inner);
+    ENDS_BETWEEN_KEYS.call_once(|| {
+        let _runtime = runtime().enter();
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            runtime().spawn(async move {
+                term.recv().await;
+                let _up = hold();
+                // SAFETY: ends the process at once, as the signal would have.
+                unsafe { libc::_exit(128 + libc::SIGTERM) }
+            });
+        }
+    });
+    hold()
+}
+
+/// Type `text` in parts: each key in it that could answer a question goes to
+/// `tap`, and what is between them to `send`.
+pub(crate) fn type_in_parts(
     text: &str,
-    mut look: impl FnMut() -> Result<()>,
+    mut tap: impl FnMut(&str) -> Result<()>,
     mut send: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
+    let text = with_line_feeds(text);
     let total = text.chars().count();
     let mut done = 0;
-    for part in parts(text) {
+    for part in parts(&text) {
         let sent = if part.starts_with(answers) {
-            look().and_then(|()| send(part))
+            tap(part)
         } else {
             send(part)
         };
@@ -81,11 +135,11 @@ fn send_parts(
 
 /// The time the looks at `text` may add to the call that types it.
 pub(crate) fn looking_budget(text: &str) -> Duration {
-    if session_shell().is_none() {
+    if !draws_questions() {
         return Duration::ZERO;
     }
-    LOOK_BUDGET
-        + LOOK_ALLOWANCE.saturating_mul(u32::try_from(parts(text).len()).unwrap_or(u32::MAX))
+    let keys = text.chars().filter(|&ch| answers(ch)).count();
+    LOOK_BUDGET + (LOOK_ALLOWANCE + ARRIVES).saturating_mul(u32::try_from(keys).unwrap_or(u32::MAX))
 }
 
 /// Whether the key for `ch` presses a button, or moves to another one.
@@ -93,20 +147,14 @@ fn answers(ch: char) -> bool {
     matches!(ch, '\r' | '\n' | '\t' | ' ')
 }
 
-/// `text` cut before each character that [`answers`], `\r\n` being one Return.
-fn parts(text: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut previous = '\0';
-    for (at, ch) in text.char_indices() {
-        if at > start && answers(ch) && !(previous == '\r' && ch == '\n') {
-            parts.push(&text[start..at]);
-            start = at;
-        }
-        previous = ch;
-    }
-    parts.push(&text[start..]);
-    parts
+/// `text` with each character that [`answers`] on its own.
+fn parts(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive(answers)
+        .flat_map(|part| {
+            let (plain, key) = part.split_at(part.trim_end_matches(answers).len());
+            [plain, key]
+        })
+        .filter(|part| !part.is_empty())
 }
 
 /// The shell this session runs, if it is one that draws its own questions. It
@@ -217,59 +265,81 @@ async fn shows_dialog(bus: &zbus::Connection, name: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     #[test]
-    fn each_key_that_could_answer_starts_a_part() {
-        assert_eq!(parts("to you\n\tand"), ["to", " you", "\n", "\tand"]);
-        assert_eq!(parts("a\r\nb\rc"), ["a", "\r\nb", "\rc"]);
-        assert_eq!(parts(" a"), [" a"]);
+    fn each_key_that_could_answer_is_a_part() {
+        let parts = |text| parts(text).collect::<Vec<_>>();
+        assert_eq!(
+            parts("to you\n\tand"),
+            ["to", " ", "you", "\n", "\t", "and"]
+        );
+        assert_eq!(parts(" a "), [" ", "a", " "]);
         assert_eq!(parts("hello"), ["hello"]);
-        assert_eq!(parts(""), [""]);
-    }
-
-    #[test]
-    fn a_look_comes_right_before_each_such_key() {
-        let log = RefCell::new(Vec::new());
-        send_parts(
-            "ab\tcd e",
-            || {
-                log.borrow_mut().push("look".to_owned());
-                Ok(())
-            },
-            |part| {
-                log.borrow_mut().push(part.to_owned());
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(*log.borrow(), ["ab", "look", "\tcd", "look", " e"]);
+        assert!(parts("").is_empty());
     }
 
     #[test]
     fn a_question_ends_the_typing_and_says_how_far_it_got() {
         let typed = RefCell::new(String::new());
-        let asking = |typed: &RefCell<String>| {
+        let send = |part: &str| {
+            typed.borrow_mut().push_str(part);
+            Ok(())
+        };
+        let tap = |key: &str| {
             if typed.borrow().contains('\t') {
                 bail!("gnome-shell is asking the person something");
             }
-            Ok(())
+            send(key)
         };
-        let error = send_parts(
-            "ab\tcd e",
-            || asking(&typed),
-            |part| {
-                typed.borrow_mut().push_str(part);
-                Ok(())
-            },
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(*typed.borrow(), "ab\tcd");
-        assert!(error.contains("after 5 of 7 characters"), "{error}");
+        let error = type_in_parts("ab\r\n\tcd e", tap, send)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(*typed.borrow(), "ab\n\tcd");
+        assert!(error.contains("after 6 of 8 characters"), "{error}");
         assert!(error.contains("asking the person"), "{error}");
         // Nothing went out: the refusal stands as it is.
-        let error = send_parts("\tab", || bail!("asking"), |_| Ok(())).unwrap_err();
+        let error = type_in_parts("\tab", |_| bail!("asking"), send).unwrap_err();
         assert_eq!(error.to_string(), "asking");
+    }
+
+    /// What goes out for one key when a question comes up at look number `asks_at`.
+    fn tapped(asks_at: usize) -> (Result<()>, Vec<&'static str>) {
+        let looks = Cell::new(0);
+        let log = RefCell::new(Vec::new());
+        let result = tap_between_looks(
+            || {
+                looks.set(looks.get() + 1);
+                if looks.get() == asks_at {
+                    bail!("asking");
+                }
+                Ok(())
+            },
+            || {
+                log.borrow_mut().push("down");
+                Ok(())
+            },
+            |forget| {
+                log.borrow_mut()
+                    .push(if forget { "forget, up" } else { "up" });
+                Ok(())
+            },
+        );
+        (result, log.into_inner())
+    }
+
+    #[test]
+    fn a_question_that_comes_up_with_a_key_down_never_gets_it() {
+        let (result, log) = tapped(0);
+        assert!(result.is_ok());
+        assert_eq!(log, ["down", "up"]);
+
+        let (result, log) = tapped(1);
+        assert_eq!(result.unwrap_err().to_string(), "asking");
+        assert!(log.is_empty());
+
+        let (result, log) = tapped(2);
+        assert_eq!(result.unwrap_err().to_string(), "asking");
+        assert_eq!(log, ["down", "forget, up"]);
     }
 }

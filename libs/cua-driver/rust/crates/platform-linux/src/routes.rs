@@ -11,8 +11,6 @@
 
 use std::sync::{Arc, PoisonError, RwLock};
 
-#[cfg(target_os = "linux")]
-use crate::atspi::shell_dialog;
 use crate::desktop::{Compositor, Desktop};
 use cua_driver_core::image_utils::CapturedImage;
 
@@ -402,22 +400,18 @@ impl LinuxCapture for LinuxRoutes {
 #[cfg(target_os = "linux")]
 impl LinuxKeyboard for LinuxRoutes {
     fn type_text(&self, window: Option<u64>, text: &str) -> anyhow::Result<()> {
-        shell_dialog::type_in_parts(text, |part| {
-            first_route("keyboard", &self.keyboard, |route| {
-                route.type_text(window, part)
-            })
+        first_route("keyboard", &self.keyboard, |route| {
+            route.type_text(window, text)
         })
     }
 
     fn press_key(&self, window: Option<u64>, key: &str) -> anyhow::Result<()> {
-        shell_dialog::refuse_while_asking()?;
         first_route("keyboard", &self.keyboard, |route| {
             route.press_key(window, key)
         })
     }
 
     fn hotkey(&self, window: Option<u64>, keys: &[String]) -> anyhow::Result<()> {
-        shell_dialog::refuse_while_asking()?;
         first_route("keyboard", &self.keyboard, |route| {
             route.hotkey(window, keys)
         })

@@ -101,7 +101,7 @@ fn load_xkb1(soname: &str) -> Result<Xkb1> {
 
 /// `text` with every line ending a line feed, so a Windows line ending is one
 /// press of Return on every compositor.
-pub(in crate::wayland) fn with_line_feeds(text: &str) -> Cow<'_, str> {
+pub(crate) fn with_line_feeds(text: &str) -> Cow<'_, str> {
     if text.contains('\r') {
         Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
     } else {

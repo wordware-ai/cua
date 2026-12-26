@@ -141,6 +141,11 @@ enum Cmd {
         action: Option<Arc<Action>>,
         reply: Sender<anyhow::Result<()>>,
     },
+    CheckText {
+        text: String,
+        desktop: DesktopFacts,
+        reply: Sender<anyhow::Result<()>>,
+    },
     PressKey {
         keycode: u32,
         reply: Sender<anyhow::Result<()>>,
@@ -357,6 +362,21 @@ pub fn scroll(dx: f64, dy: f64) -> anyhow::Result<()> {
 pub fn type_text(text: &str) -> anyhow::Result<()> {
     ensure_started()?;
     send_text(tx()?, text, DesktopFacts::read(), REPLY_WAIT)
+}
+
+/// Whether [`type_text`] can type all of `text`, for a caller that sends it in
+/// parts: the refusal it would get, with nothing typed.
+pub fn check_text(text: &str) -> anyhow::Result<()> {
+    ensure_started()?;
+    let (tx_r, rx_r) = bounded(1);
+    tx()?
+        .send(Cmd::CheckText {
+            text: text.to_string(),
+            desktop: DesktopFacts::read(),
+            reply: tx_r,
+        })
+        .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
+    wait_for_reply(rx_r)
 }
 
 fn send_text(
@@ -703,7 +723,7 @@ fn run_calloop(context: reis::ei::Context, rx: Receiver<Cmd>) -> anyhow::Result<
         // Input stays in order, so nothing starts while a text is going out.
         if pending
             .iter()
-            .any(|(cmd, _)| matches!(cmd, Cmd::TypeText { .. }))
+            .any(|(cmd, _)| matches!(cmd, Cmd::TypeText { .. } | Cmd::CheckText { .. }))
         {
             state.probe_keyboard();
         }
@@ -1044,7 +1064,7 @@ impl EisState {
             Cmd::PressKey { .. } | Cmd::KeySequence { .. } => {
                 self.device_with_interface("ei_keyboard").is_some()
             }
-            Cmd::TypeText { .. } => {
+            Cmd::TypeText { .. } | Cmd::CheckText { .. } => {
                 let keyboard = self.device_with_interface("ei_keyboard").is_some();
                 (self.device_with_interface("ei_text").is_some() || keyboard)
                     && (!keyboard || self.keyboard_settled())
@@ -1066,7 +1086,7 @@ impl EisState {
             return;
         }
         let result = self.run_command(&cmd);
-        let needs_sync = !matches!(cmd, Cmd::WaitReady { .. });
+        let needs_sync = !matches!(cmd, Cmd::WaitReady { .. } | Cmd::CheckText { .. });
         let Some(reply) = cmd.into_reply() else {
             return;
         };
@@ -1097,7 +1117,7 @@ impl EisState {
             Cmd::WaitReady { interface, .. } => {
                 format!("no resumed EIS {interface} device negotiated within 20s")
             }
-            Cmd::TypeText { .. } => refused(NOT_READY).to_string(),
+            Cmd::TypeText { .. } | Cmd::CheckText { .. } => refused(NOT_READY).to_string(),
             _ => NOT_READY.to_string(),
         };
         if let Some(reply) = cmd.into_reply() {
@@ -1229,6 +1249,9 @@ impl EisState {
                     kb.key(keycode, state);
                     device.frame(serial, event_time_us());
                 });
+            }
+            Cmd::CheckText { text, desktop, .. } => {
+                self.text_route(text, *desktop)?;
             }
             Cmd::TypeText { .. } | Cmd::Shutdown => {}
         }
@@ -1569,6 +1592,7 @@ impl Cmd {
             | Cmd::MoveAbsolute { reply, .. }
             | Cmd::Scroll { reply, .. }
             | Cmd::TypeText { reply, .. }
+            | Cmd::CheckText { reply, .. }
             | Cmd::PressKey { reply, .. }
             | Cmd::KeySequence { reply, .. }
             | Cmd::Drag { reply, .. } => Some(reply),

@@ -45,6 +45,7 @@ pub use mpx_keyboard::{
     send_virtual_keyboard_text_paced, KeyboardDeliveryReport, MPX_UINPUT_PATH,
 };
 
+use crate::atspi::shell_dialog;
 use crate::x11_mpx_pool::{
     self, PairPreference, ParkedSlave, SlavePool, XiDevice, UINPUT_POINTER_SUFFIX,
 };
@@ -4069,7 +4070,15 @@ pub fn send_type_text_xtest(text: &str) -> Result<()> {
 /// [`send_type_text_xtest`] with the `delay_ms` contract in `pacing`.
 pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> {
     let (conn, _) = connect_x11_for_input()?;
-    crate::atspi::shell_dialog::type_in_parts(text, |part| type_text_xtest(&conn, part, pacing))
+    let send = |part: &str| type_text_xtest(&conn, part, pacing);
+    if !shell_dialog::draws_questions() {
+        return send(text);
+    }
+    let look_and_send = |key: &str| {
+        shell_dialog::refuse_while_asking()?;
+        send(key)
+    };
+    shell_dialog::type_in_parts(text, look_and_send, send)
 }
 
 pub(crate) fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Result<()> {
@@ -4272,7 +4281,7 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
         None
     };
 
-    crate::atspi::shell_dialog::refuse_while_asking()?;
+    shell_dialog::refuse_while_asking()?;
     // Press modifiers (+ auto-Shift), tap the key, release in reverse order.
     let mut delivered = Delivered::new(&conn);
     for kc in mod_keycodes

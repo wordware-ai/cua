@@ -45,7 +45,7 @@ pub mod sway_ipc;
 mod text_keys;
 pub mod umbriel_ipc;
 mod xkb;
-pub(crate) use text_keys::NOTHING_TYPED;
+pub(crate) use text_keys::{with_line_feeds, NOTHING_TYPED};
 mod virtual_keyboard;
 // RemoteDesktop/libei input is portable and ships in release binaries.
 #[cfg(feature = "portal-input")]
@@ -99,6 +99,8 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 /// Linux evdev BTN_LEFT — the button code the virtual-pointer protocol expects.
 const BTN_LEFT: u32 = 0x110;
 
+#[cfg(feature = "portal-input")]
+use crate::atspi::shell_dialog;
 use crate::routes::{
     CursorReadout, CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, DisplayRoute,
     KeyboardRoute, LinuxCapture as _, LinuxKeyboard as _, Outcome, WindowRoute,
@@ -4368,20 +4370,35 @@ fn libei_type_text(text: &str) -> anyhow::Result<()> {
     if text.is_empty() {
         return Ok(());
     }
-    libei::type_text(text).inspect(|()| note_route(KeyboardVia::Libei))
+    let typed = if shell_dialog::draws_questions() {
+        libei::check_text(text)?;
+        shell_dialog::type_in_parts(
+            text,
+            |key| {
+                let name = match key {
+                    " " => "space",
+                    "\t" => "tab",
+                    _ => "return",
+                };
+                libei_press_key(name)
+            },
+            libei::type_text,
+        )
+    } else {
+        libei::type_text(text)
+    };
+    typed.inspect(|()| note_route(KeyboardVia::Libei))
 }
 
 #[cfg(feature = "portal-input")]
 fn libei_press_key(key: &str) -> anyhow::Result<()> {
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
-    libei::press_key(keycode).inspect(|()| note_route(KeyboardVia::Libei))
+    libei_tap(&[], keycode)
 }
 
 #[cfg(feature = "portal-input")]
 fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
-    use libei::KeyTransition::{Press, Release};
-
     let mut modifier_codes = Vec::with_capacity(mods.len());
     for modifier in mods {
         modifier_codes.push(match modifier.as_str() {
@@ -4394,12 +4411,52 @@ fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
     }
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
-    let mut transitions = Vec::with_capacity(modifier_codes.len() * 2 + 2);
-    transitions.extend(modifier_codes.iter().copied().map(Press));
-    transitions.push(Press(keycode));
-    transitions.push(Release(keycode));
-    transitions.extend(modifier_codes.iter().rev().copied().map(Release));
-    libei::key_sequence(&transitions).inspect(|()| note_route(KeyboardVia::Libei))
+    libei_tap(&modifier_codes, keycode)
+}
+
+/// Tap `key` with `modifiers` held, in one go, or as [`shell_dialog::tap`] does
+/// it on a desktop that draws its own questions.
+#[cfg(feature = "portal-input")]
+fn libei_tap(modifiers: &[u32], key: u32) -> anyhow::Result<()> {
+    let down = keys_down(modifiers, key);
+    let up = |forget| libei::key_sequence(&keys_up(modifiers, key, forget));
+    let tapped = if shell_dialog::draws_questions() {
+        shell_dialog::tap(
+            || {
+                crate::input::action::admit(|| ())?;
+                libei::key_sequence(&down)
+            },
+            up,
+        )
+    } else {
+        libei::key_sequence(&[down, keys_up(modifiers, key, false)].concat())
+    };
+    tapped.inspect(|()| note_route(KeyboardVia::Libei))
+}
+
+#[cfg(feature = "portal-input")]
+fn keys_down(modifiers: &[u32], key: u32) -> Vec<libei::KeyTransition> {
+    use libei::KeyTransition::Press;
+    modifiers.iter().copied().chain([key]).map(Press).collect()
+}
+
+/// Let go of `key` and `modifiers`. To make a button `forget` the key first, the
+/// keyboard goes on to the next one and back: a button that loses it drops the
+/// press, and so does the dialog when any other key goes down.
+#[cfg(feature = "portal-input")]
+fn keys_up(modifiers: &[u32], key: u32, forget: bool) -> Vec<libei::KeyTransition> {
+    use libei::KeyTransition::{Press, Release};
+    const TAB: u32 = 15;
+    const SHIFT: u32 = 42;
+    let modifiers = modifiers.iter().rev().copied().map(Release);
+    if !forget {
+        return [Release(key)].into_iter().chain(modifiers).collect();
+    }
+    modifiers
+        .chain([Press(TAB), Release(TAB)])
+        .chain([Press(SHIFT), Press(TAB), Release(TAB), Release(SHIFT)])
+        .chain([Release(key)])
+        .collect()
 }
 
 /// Map cua key names to Linux evdev keycodes for the libei `press_key` path
@@ -6769,6 +6826,26 @@ mod tests {
             result.unwrap();
             assert_eq!(events[0], motion(0.0, 0.0));
             assert_eq!(events[1], motion(0.0, 0.0));
+        }
+
+        #[test]
+        fn a_key_is_let_go_after_the_button_forgot_it() {
+            use libei::KeyTransition::{Press, Release};
+            assert_eq!(keys_down(&[29], 28), [Press(29), Press(28)]);
+            assert_eq!(keys_up(&[29], 28, false), [Release(28), Release(29)]);
+            assert_eq!(
+                keys_up(&[29], 28, true),
+                [
+                    Release(29),
+                    Press(15),
+                    Release(15),
+                    Press(42),
+                    Press(15),
+                    Release(15),
+                    Release(42),
+                    Release(28),
+                ]
+            );
         }
 
         #[test]
