@@ -14,6 +14,7 @@
 //! key is down.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -117,16 +118,25 @@ fn tap_and_look(
         .map_err(|error| anyhow!("{error:#}; this key may have gone out"))
 }
 
-/// Held while a key is down. The compositor lets a client's keys go when it
-/// ends, which a question's button takes for its answer, so a SIGTERM ends the
-/// driver between keys.
-fn key_down() -> MutexGuard<'static, ()> {
+/// Whether a SIGTERM came: what is down goes up, and nothing else goes down.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn ending() -> bool {
+    ENDING.load(Ordering::Relaxed)
+}
+
+/// Held while a key or a mouse button is down, so a SIGTERM ends the driver
+/// between two. A Wayland compositor lets a client's keys go when it ends, which
+/// a question's button takes for its answer. Xorg doesn't: a key would stay down
+/// and repeat, into whatever has the keyboard, until the next one is pressed.
+pub(crate) fn key_down() -> MutexGuard<'static, ()> {
     static ENDS_BETWEEN_KEYS: Once = Once::new();
     ENDS_BETWEEN_KEYS.call_once(|| {
         let _runtime = runtime().enter();
         if let Ok(mut term) = signal(SignalKind::terminate()) {
             runtime().spawn(async move {
                 term.recv().await;
+                ENDING.store(true, Ordering::Relaxed);
                 // Not on the runtime's one worker, which the look at a key that is
                 // down needs to get its answer.
                 tokio::task::spawn_blocking(|| {
@@ -137,6 +147,9 @@ fn key_down() -> MutexGuard<'static, ()> {
             });
         }
     });
+    while ending() {
+        std::thread::sleep(ARRIVES);
+    }
     hold_keys()
 }
 

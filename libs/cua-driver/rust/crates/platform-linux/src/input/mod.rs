@@ -4119,6 +4119,7 @@ pub(crate) fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePac
             let key_pacing = TypePacing {
                 delay_ms: x11_text_plan::effective_delay_ms(pacing.delay_ms, has_extended),
             };
+            let down = shell_dialog::key_down();
             let mut delivered = Delivered::new(conn);
             for kc in key
                 .needs_shift
@@ -4135,9 +4136,11 @@ pub(crate) fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePac
                 pause_unless_zero(key_pacing.hold());
             }
             delivered.release_held()?;
-            conn.flush()?;
+            // The key is up only once the server has the release.
+            conn.get_input_focus()?.reply()?;
             client.borrow_mut().borrowed.mark_sent(key.keycode);
             delivered.confirmed();
+            drop(down);
             let gap = key_pacing.gap();
             pause_unless_zero(gap);
             prev_gap.set(gap);
@@ -4334,7 +4337,9 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
             tab_there_and_back(&conn, &mapping)?;
         }
         delivered.release_held()?;
-        conn.flush()?;
+        // An error closes the connection next, and what the server hasn't read
+        // by then is lost: the key would stay down.
+        conn.get_input_focus()?.reply()?;
         delivered.confirmed();
         Ok(())
     };
@@ -4342,6 +4347,7 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     if shell_dialog::draws_questions() && ANSWERS.contains(&keysym) {
         shell_dialog::tap(press, let_go)?;
     } else {
+        let _down = shell_dialog::key_down();
         press()?;
         hold_unverified_tap(KEY_DELAY_MS);
         let_go(false)?;
@@ -4406,6 +4412,7 @@ pub fn send_click_xtest_desktop_with_modifiers(
         }
         modifier_keycodes.push(keycode);
     }
+    let _down = shell_dialog::key_down();
     let mut delivered = Delivered::new(&conn);
     let gesture_result = (|| -> Result<()> {
         for &keycode in &modifier_keycodes {
@@ -4520,6 +4527,7 @@ pub fn send_drag_xtest_desktop_with_modifiers(
     }
     let steps = steps.max(1);
     let delay = duration_ms / steps as u64;
+    let _down = shell_dialog::key_down();
     let mut delivered = Delivered::new(&conn);
 
     let gesture_result = (|| -> Result<()> {
@@ -4552,6 +4560,9 @@ pub fn send_drag_xtest_desktop_with_modifiers(
         })?;
         conn.flush()?;
         for step in 1..=steps {
+            if shell_dialog::ending() {
+                bail!("the driver was stopped in the middle of the drag");
+            }
             let t = step as f64 / steps as f64;
             let x = from_x as f64 + (to_x - from_x) as f64 * t;
             let y = from_y as f64 + (to_y - from_y) as f64 * t;
@@ -4906,6 +4917,54 @@ mod admission_tests {
         action.abandon();
         dragging.join().unwrap().unwrap_err();
         assert!(!held(), "the abandoned drag left button 1 held");
+    }
+
+    /// Types, or drags, on the display it's given, until it's ended.
+    #[test]
+    #[ignore = "the test below runs it on its own"]
+    fn gives_input_until_it_is_ended() {
+        let display = std::env::var("ENDED_ON").unwrap();
+        let _display = crate::test_env::x11_display(&display);
+        let done = if std::env::var("ENDED_AT").unwrap() == "a letter" {
+            send_type_text_xtest_paced(&"a".repeat(2000), TypePacing { delay_ms: 50 })
+        } else {
+            send_drag_xtest_desktop_with_modifiers(10, 10, 200, 200, 1, 20_000, 400, &["shift"])
+        };
+        // Whoever started it ends it, however its input ended.
+        eprintln!("{done:?}");
+        sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_sigterm_leaves_no_key_and_no_button_down() {
+        let (_server, display) = private_display();
+        let (conn, screen) = RustConnection::connect(Some(&display)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let down = || {
+            let keys = conn.query_keymap().unwrap().reply().unwrap().keys;
+            let mask = conn.query_pointer(root).unwrap().reply().unwrap().mask;
+            keys.iter().any(|&held| held != 0) || mask.contains(KeyButMask::BUTTON1)
+        };
+        // A letter is down for a moment only, so more than one try.
+        for at in ["a letter", "a letter", "a letter", "a letter", "a drag"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["gives_input_until_it_is_ended", "--ignored"])
+                .envs([("ENDED_ON", display.as_str()), ("ENDED_AT", at)])
+                .stderr(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let begun = std::time::Instant::now();
+            while !down() {
+                assert!(begun.elapsed() < Duration::from_secs(10), "no {at}");
+            }
+            let sent = std::time::Instant::now();
+            unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+            let code = child.wait().unwrap().code();
+            assert!(sent.elapsed() < Duration::from_secs(1), "{at}: too slow");
+            assert_eq!(code, Some(128 + libc::SIGTERM), "{at}");
+            assert!(!down(), "{at} left something down");
+        }
     }
 }
 
