@@ -185,11 +185,10 @@ pub fn press_key_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
 
-    let result = (|| {
-        post_global_key(&source, key_code, true, active_flags)?;
-        std::thread::sleep(std::time::Duration::from_millis(8));
-        post_global_key(&source, key_code, false, active_flags)
-    })();
+    // Let go of even when it was held back: macOS has counted it as down by then.
+    let down = post_global_key(&source, key_code, true, active_flags);
+    std::thread::sleep(std::time::Duration::from_millis(8));
+    let result = down.and(post_global_key(&source, key_code, false, active_flags));
 
     release_global_modifiers(
         &source,
@@ -346,13 +345,14 @@ pub fn type_text_global(text: &str, inter_char_delay_ms: u64) -> anyhow::Result<
         down.set_string(&value);
         down.set_flags(CGEventFlags::CGEventFlagNull);
         let answers = matches!(ch, '\r' | '\n' | ' ');
-        key_guard::post(&down, answers).map_err(|error| stopped_after(typed, text, error))?;
+        let sent = key_guard::post(&down, answers);
         std::thread::sleep(std::time::Duration::from_millis(8));
         let up = CGEvent::new_keyboard_event(source.clone(), 0, false)
             .map_err(|_| anyhow::anyhow!("CGEvent keyboard up failed"))?;
         up.set_string(&value);
         up.set_flags(CGEventFlags::CGEventFlagNull);
-        key_guard::post(&up, answers)?;
+        sent.and(key_guard::post(&up, answers))
+            .map_err(|error| stopped_after(typed, text, error))?;
         std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms.max(8)));
     }
     Ok(())
@@ -424,7 +424,8 @@ pub fn press_key_bare_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()
 }
 
 /// Post each transition, with its key code, on the global HID queue. The ones
-/// after a key that was held back still go out: they let go of its modifiers.
+/// after a key that was held back still go out: they let go of it and of its
+/// modifiers.
 fn post_transitions(transitions: &[(u16, CGEvent)]) -> anyhow::Result<()> {
     let mut result = Ok(());
     for (key_code, event) in transitions {
