@@ -1282,16 +1282,17 @@ fn named_pipe_host_pid_is_authorized(expected: Option<u32>, actual: Option<u32>)
 
 /// Build the named-pipe ACL for one daemon mode.
 ///
-/// Both service and embedded modes are private to the current user while
-/// retaining the low mandatory label needed when host and runtime integrity
-/// levels differ. Every accepted instance is additionally checked against the
-/// connected client's process token before request parsing.
+/// Both service and embedded modes are private to the current user, and to
+/// programs with the rights an ordinary one of the user's has: a low-integrity
+/// program or an app container runs as the user too, but may not act for them.
+/// Every accepted instance is additionally checked against the connected
+/// client's process token before request parsing.
 #[cfg(target_os = "windows")]
 unsafe fn build_pipe_security_attrs(
     _embedded: bool,
 ) -> Option<(SecurityAttributesRaw, *mut std::ffi::c_void)> {
     let sid = lanes::process_user_sid(None).ok()?;
-    security_attrs_from_sddl(&format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;LW)"))
+    security_attrs_from_sddl(&format!("D:P(A;;GA;;;{sid})S:(ML;;NWNR;;;ME)"))
 }
 
 #[cfg(target_os = "windows")]
