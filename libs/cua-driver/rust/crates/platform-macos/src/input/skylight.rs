@@ -81,6 +81,9 @@ type GetFrontProcessFn = unsafe extern "C" fn(*mut c_void) -> i32;
 /// Deprecated but still resolves. Writes the target pid's 8-byte PSN.
 type GetProcessForPIDFn = unsafe extern "C" fn(pid_t, *mut c_void) -> i32;
 
+/// `OSStatus GetProcessPID(const void *psn, pid_t *out)`, its reverse.
+type GetProcessPIDFn = unsafe extern "C" fn(*const c_void, *mut pid_t) -> i32;
+
 /// Factory: `+[SLSEventAuthenticationMessage messageWithEventRecord:pid:version:]`
 /// ObjC send: `(id self, SEL _cmd, void* record, int32 pid, uint32 version) -> id`
 type FactoryMsgSendFn = unsafe extern "C" fn(
@@ -221,6 +224,33 @@ fn get_front_process_fn() -> Option<GetFrontProcessFn> {
 fn get_process_for_pid_fn() -> Option<GetProcessForPIDFn> {
     static SYM: OnceLock<Option<GetProcessForPIDFn>> = OnceLock::new();
     *SYM.get_or_init(|| find_sym(b"GetProcessForPID\0").map(|p| unsafe { as_fn(p) }))
+}
+
+/// `OSStatus SLPSGetKeyFocusProcess(void *psn)`: writes the PSN of the process
+/// WindowServer hands key events to.
+fn get_key_focus_process_fn() -> Option<GetFrontProcessFn> {
+    static SYM: OnceLock<Option<GetFrontProcessFn>> = OnceLock::new();
+    *SYM.get_or_init(|| find_sym(b"SLPSGetKeyFocusProcess\0").map(|p| unsafe { as_fn(p) }))
+}
+
+fn get_process_pid_fn() -> Option<GetProcessPIDFn> {
+    static SYM: OnceLock<Option<GetProcessPIDFn>> = OnceLock::new();
+    *SYM.get_or_init(|| find_sym(b"GetProcessPID\0").map(|p| unsafe { as_fn(p) }))
+}
+
+/// The process WindowServer hands key events to now. It isn't always the
+/// frontmost one: Spotlight and macOS's permission questions take the keyboard
+/// without coming to the front.
+pub(super) fn key_focus_pid() -> Option<pid_t> {
+    let get_focus = get_key_focus_process_fn()?;
+    let pid_of = get_process_pid_fn()?;
+    let mut psn = [0u8; 8];
+    let mut pid: pid_t = 0;
+    let found = unsafe {
+        get_focus(psn.as_mut_ptr() as *mut c_void) == 0
+            && pid_of(psn.as_ptr() as *const c_void, &mut pid) == 0
+    };
+    (found && pid > 0).then_some(pid)
 }
 
 /// `true` when `SLEventPostToPid` resolved.

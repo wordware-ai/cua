@@ -13,6 +13,59 @@ use foreign_types::ForeignType;
 
 const SCREEN_SHARING_BUNDLE_ID: &str = "com.apple.ScreenSharing";
 const SHIFT_KEY_CODE: u16 = 56;
+const RETURN_KEY_CODE: u16 = 36;
+
+/// The programs macOS asks the person with: for a password, or whether an app
+/// may control another, record the screen or read their files.
+const ASKING_PROGRAMS: [&str; 5] = [
+    "UserNotificationCenter",
+    "SecurityAgent",
+    "coreautha",
+    "AuthorizationPromptService",
+    "universalAccessAuthWarn",
+];
+
+/// Where a key for the frontmost application goes.
+///
+/// The HID queue hands a key to whatever has the keyboard once it arrives. That
+/// can be a question macOS put to the person a moment ago, and those start on
+/// "Allow": a Return grants what is asked. So a Return goes to the process that
+/// has the keyboard now, and to no other, unless that one is asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyDestination {
+    HidQueue,
+    Process(i32),
+}
+
+impl KeyDestination {
+    fn of(key_code: u16) -> anyhow::Result<Self> {
+        if key_code != RETURN_KEY_CODE {
+            return Ok(Self::HidQueue);
+        }
+        let pid = crate::input::skylight::key_focus_pid().ok_or_else(|| {
+            anyhow::anyhow!("can't tell which program has the keyboard; nothing was sent")
+        })?;
+        Self::of_return(pid, crate::apps::path_of_pid(pid).as_deref())
+    }
+
+    fn of_return(pid: i32, path: Option<&str>) -> anyhow::Result<Self> {
+        let name = path.and_then(|path| path.rsplit('/').next());
+        match name {
+            None => anyhow::bail!("can't tell which program has the keyboard; nothing was sent"),
+            Some(name) if ASKING_PROGRAMS.contains(&name) => anyhow::bail!(
+                "macOS is asking the person something ({name}), which only they may answer; nothing was sent"
+            ),
+            Some(_) => Ok(Self::Process(pid)),
+        }
+    }
+
+    fn post(self, event: &CGEvent) {
+        match self {
+            Self::HidQueue => event.post(core_graphics::event::CGEventTapLocation::HID),
+            Self::Process(pid) => post_keyboard_event(pid, event),
+        }
+    }
+}
 
 fn is_screen_sharing_bundle_id(bundle_id: &str) -> bool {
     bundle_id == SCREEN_SHARING_BUNDLE_ID
@@ -150,6 +203,7 @@ pub fn press_key_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     use core_graphics::event::CGEventTapLocation;
 
     let key_code = key_name_to_code(key)?;
+    let destination = KeyDestination::of(key_code)?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let mut active_flags = CGEventFlags::CGEventFlagNull;
@@ -190,21 +244,10 @@ pub fn press_key_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     }
 
     let result = (|| {
-        post_global_key(
-            &source,
-            key_code,
-            true,
-            active_flags,
-            CGEventTapLocation::HID,
-        )?;
+        destination.post(&key_event(&source, key_code, true, active_flags)?);
         std::thread::sleep(std::time::Duration::from_millis(8));
-        post_global_key(
-            &source,
-            key_code,
-            false,
-            active_flags,
-            CGEventTapLocation::HID,
-        )
+        destination.post(&key_event(&source, key_code, false, active_flags)?);
+        Ok(())
     })();
 
     release_global_modifiers(
@@ -270,11 +313,20 @@ fn post_global_key(
     flags: CGEventFlags,
     tap: core_graphics::event::CGEventTapLocation,
 ) -> anyhow::Result<()> {
+    key_event(source, key_code, key_down, flags)?.post(tap);
+    Ok(())
+}
+
+fn key_event(
+    source: &CGEventSource,
+    key_code: u16,
+    key_down: bool,
+    flags: CGEventFlags,
+) -> anyhow::Result<CGEvent> {
     let event = CGEvent::new_keyboard_event(source.clone(), key_code, key_down)
         .map_err(|_| anyhow::anyhow!("CGEvent keyboard event creation failed"))?;
     event.set_flags(flags);
-    event.post(tap);
-    Ok(())
+    Ok(event)
 }
 
 fn release_global_modifiers(
@@ -392,8 +444,6 @@ pub fn type_text_global(text: &str, inter_char_delay_ms: u64) -> anyhow::Result<
 /// payload carried by keycode 0, so the ordinary text synthesis path cannot be
 /// used for them.
 pub fn type_text_physical_global(text: &str, inter_char_delay_ms: u64) -> anyhow::Result<()> {
-    use core_graphics::event::CGEventTapLocation;
-
     // Validate the complete payload before posting its first event. A string
     // containing an unsupported character must fail without partially typing.
     let event_groups = text
@@ -405,8 +455,9 @@ pub fn type_text_physical_global(text: &str, inter_char_delay_ms: u64) -> anyhow
             .iter()
             .map(|event| create_bare_keyboard_event(event.key_code, event.key_down))
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let destination = KeyDestination::of(events[0].key_code)?;
         for cg_event in native_events {
-            cg_event.post(CGEventTapLocation::HID);
+            destination.post(&cg_event);
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
         if inter_char_delay_ms > 8 {
@@ -428,8 +479,6 @@ pub fn type_text_physical_global(text: &str, inter_char_delay_ms: u64) -> anyhow
 /// Remote-input clients such as Screen Sharing re-derive modifiers from the
 /// keycode transitions and ignore the flags, so both consumers are served.
 pub fn press_key_bare_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
-    use core_graphics::event::CGEventTapLocation;
-
     let key_code = key_name_to_code(key)?;
     let mut modifier_keys = Vec::new();
     for modifier in modifiers {
@@ -446,11 +495,17 @@ pub fn press_key_bare_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()
         .map(|(code, down, flags)| {
             let event = create_bare_keyboard_event(code, down)?;
             event.set_flags(flags);
-            Ok(event)
+            Ok((code, event))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    for event in events {
-        event.post(CGEventTapLocation::HID);
+    let base = KeyDestination::of(key_code)?;
+    for (code, event) in events {
+        let destination = if code == key_code {
+            base
+        } else {
+            KeyDestination::HidQueue
+        };
+        destination.post(&event);
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
     Ok(())
@@ -929,6 +984,31 @@ mod tests {
                 .contains(CGEventFlags::CGEventFlagCommand),
             "the chord's base key must carry Command"
         );
+    }
+
+    #[test]
+    fn a_return_goes_to_the_program_with_the_keyboard_unless_macos_is_asking() {
+        assert_eq!(
+            KeyDestination::of_return(
+                7,
+                Some("/System/Applications/TextEdit.app/Contents/MacOS/TextEdit")
+            )
+            .unwrap(),
+            KeyDestination::Process(7)
+        );
+        for name in ASKING_PROGRAMS {
+            let path = format!("/System/Library/CoreServices/{name}.app/Contents/MacOS/{name}");
+            let error = KeyDestination::of_return(7, Some(&path)).unwrap_err();
+            assert!(error.to_string().contains("nothing was sent"), "{error}");
+        }
+        assert!(KeyDestination::of_return(7, None).is_err());
+        for name in ["return", "enter"] {
+            assert_eq!(key_name_to_code(name).unwrap(), RETURN_KEY_CODE, "{name}");
+        }
+        for name in ["a", "tab", "space"] {
+            let code = key_name_to_code(name).unwrap();
+            assert_eq!(KeyDestination::of(code).unwrap(), KeyDestination::HidQueue);
+        }
     }
 
     #[test]
