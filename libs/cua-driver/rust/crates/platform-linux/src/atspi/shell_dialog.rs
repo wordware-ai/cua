@@ -42,14 +42,17 @@ const ARRIVES: Duration = Duration::from_millis(50);
 
 /// How long a key may stay down for the looks. Held for longer, it repeats: from
 /// 500 ms on in GNOME, unless the person set it shorter.
-const HELD: Duration = Duration::from_millis(250);
+const HELD: Duration = Duration::from_millis(400);
 
 /// What the looks at one key add to the time a text may take. Most take a few
-/// milliseconds.
-const LOOK_ALLOWANCE: Duration = Duration::from_millis(100);
+/// milliseconds, but a shell that draws without a graphics card takes its time.
+const LOOK_ALLOWANCE: Duration = Duration::from_millis(350);
 
-/// The most such keys one text may have. Whoever calls the driver stops waiting
-/// after 150 s, and each takes about 115 ms.
+/// Whoever calls the driver stops waiting after 150 s. This is before it, so the
+/// call says how far it got.
+const MOST_LOOKING: Duration = Duration::from_secs(120);
+
+/// The most such keys one text may have: each takes about 115 ms.
 const MOST_KEYS: usize = 900;
 
 /// Whether this desktop draws its own questions.
@@ -60,14 +63,34 @@ pub(crate) fn draws_questions() -> bool {
 /// Errors while the session's shell asks the person something, and when that
 /// can't be told. Always fine on a desktop whose questions are windows.
 pub(crate) fn refuse_while_asking() -> Result<()> {
-    let Some(shell) = session_shell() else {
-        return Ok(());
-    };
-    // One look can fail with nothing up.
-    refuse_if(
-        shell,
-        look(shell, LOOK_BUDGET).or_else(|_| look(shell, LOOK_BUDGET)),
-    )
+    refuse_when(|shell| {
+        let asked = Instant::now();
+        // One look can fail with nothing up.
+        match look(shell, LOOK_BUDGET) {
+            Ok(false) if asked.elapsed() < ARRIVES => Ok(false),
+            Ok(true) => Ok(true),
+            // It was busy, maybe with putting up a question.
+            _ => {
+                std::thread::sleep(ARRIVES);
+                look(shell, LOOK_BUDGET)
+            }
+        }
+    })
+}
+
+/// [`refuse_while_asking`] while a key or a button is down, or about to be: one
+/// look, which takes no longer than `budget`.
+fn refuse_within(budget: Duration) -> Result<()> {
+    refuse_when(|shell| look(shell, budget))
+}
+
+/// [`refuse_while_asking`] right before a button goes down, under [`key_down`].
+pub(crate) fn refuse_at_the_press() -> Result<()> {
+    refuse_within(HELD)
+}
+
+fn refuse_when(asks: impl FnOnce(&'static str) -> Result<bool>) -> Result<()> {
+    session_shell().map_or(Ok(()), |shell| refuse_if(shell, asks(shell)))
 }
 
 fn refuse_if(shell: &str, asking: Result<bool>) -> Result<()> {
@@ -82,17 +105,14 @@ fn refuse_if(shell: &str, asking: Result<bool>) -> Result<()> {
 
 /// Tap a key that could answer a question, once [`refuse_while_asking`] found
 /// none: `press` it, then `let_go` of it. A question that comes up meanwhile gets
-/// nothing: `let_go(true)` makes its button forget the press first.
+/// nothing: `let_go(true)` makes its button forget the press first. `_down` is
+/// the caller's, who holds it until all this call pressed is up.
 pub(crate) fn tap(
+    _down: &KeyDown,
     press: impl FnOnce() -> Result<()>,
     let_go: impl FnOnce(bool) -> Result<()>,
 ) -> Result<()> {
-    let _down = key_down();
-    let look_for = |budget| match session_shell() {
-        Some(shell) => refuse_if(shell, look(shell, budget)),
-        None => Ok(()),
-    };
-    tap_and_look(look_for, press, let_go)
+    tap_and_look(refuse_within, press, let_go)
 }
 
 fn tap_and_look(
@@ -102,14 +122,17 @@ fn tap_and_look(
 ) -> Result<()> {
     let pressed = press().and_then(|()| {
         let down = Instant::now();
+        let mut answered = false;
         loop {
             std::thread::sleep(ARRIVES);
             let asked = Instant::now();
             look_for(HELD.saturating_sub(down.elapsed()))?;
-            // A shell this slow to answer may not have handed the key out yet.
-            if asked.elapsed() < ARRIVES {
+            // A shell this slow to answer may not have handed the key out yet. It
+            // does so next, before it's asked again.
+            if answered || asked.elapsed() < ARRIVES {
                 return Ok(());
             }
+            answered = true;
         }
     });
     let up = let_go(pressed.is_err());
@@ -125,11 +148,25 @@ pub(crate) fn ending() -> bool {
     ENDING.load(Ordering::Relaxed)
 }
 
+/// Wait for `time`, or until a SIGTERM came.
+pub(crate) fn pause_until_ending(time: Duration) {
+    let end = crate::interaction::operation_deadline(time);
+    while !ending() {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(ARRIVES));
+    }
+}
+
+pub(crate) type KeyDown = MutexGuard<'static, ()>;
+
 /// Held while a key or a mouse button is down, so a SIGTERM ends the driver
 /// between two. A Wayland compositor lets a client's keys go when it ends, which
 /// a question's button takes for its answer. Xorg doesn't: a key would stay down
 /// and repeat, into whatever has the keyboard, until the next one is pressed.
-pub(crate) fn key_down() -> MutexGuard<'static, ()> {
+pub(crate) fn key_down() -> KeyDown {
     static ENDS_BETWEEN_KEYS: Once = Once::new();
     ENDS_BETWEEN_KEYS.call_once(|| {
         let _runtime = runtime().enter();
@@ -153,7 +190,7 @@ pub(crate) fn key_down() -> MutexGuard<'static, ()> {
     hold_keys()
 }
 
-fn hold_keys() -> MutexGuard<'static, ()> {
+fn hold_keys() -> KeyDown {
     static KEY: std::sync::Mutex<()> = std::sync::Mutex::new(());
     KEY.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -203,7 +240,8 @@ pub(crate) fn looking_budget(text: &str) -> Duration {
         return Duration::ZERO;
     }
     let keys = text.chars().filter(|&ch| answers(ch)).count();
-    LOOK_BUDGET + (LOOK_ALLOWANCE + ARRIVES).saturating_mul(u32::try_from(keys).unwrap_or(u32::MAX))
+    let looks = (LOOK_ALLOWANCE + ARRIVES).saturating_mul(u32::try_from(keys).unwrap_or(u32::MAX));
+    (LOOK_BUDGET + looks).min(MOST_LOOKING)
 }
 
 /// The name of the key for a part of `text` that could answer a question.
@@ -522,6 +560,11 @@ mod tests {
         let (result, log) = tapped(2, ARRIVES);
         assert!(result.unwrap_err().to_string().contains("asking"));
         assert_eq!(log, ["down", "forget, up"]);
+
+        // One that's always this slow is fine too.
+        let (result, log) = tapped(0, ARRIVES * 2);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(log, ["down", "up"]);
 
         let start = Instant::now();
         let (result, log) = tapped(0, Duration::from_secs(5));

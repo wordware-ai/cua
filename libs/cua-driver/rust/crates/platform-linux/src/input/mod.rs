@@ -3604,6 +3604,9 @@ const ABANDONED_RELEASE_WAIT: Duration = Duration::from_secs(2);
 struct Delivered<'a> {
     conn: &'a RustConnection,
     presses: Vec<(u8, u8, bool)>,
+    /// A key that could answer a question of the desktop's, and Tab and Shift,
+    /// which make the question's button forget it (`shell_dialog::tap`).
+    answers: Option<[u8; 3]>,
 }
 
 impl<'a> Delivered<'a> {
@@ -3611,6 +3614,7 @@ impl<'a> Delivered<'a> {
         Self {
             conn,
             presses: Vec::new(),
+            answers: None,
         }
     }
 
@@ -3653,6 +3657,36 @@ impl<'a> Delivered<'a> {
         result
     }
 
+    /// What lets go of all that was pressed, latest first. For `forget`, the
+    /// keyboard goes on to the next button and back before the key that could
+    /// answer comes up, if it's down.
+    fn releases(&self, forget: bool) -> Vec<(u8, u8)> {
+        let up = |&(release, detail, _): &(u8, u8, bool)| (release, detail);
+        let all: Vec<_> = self.presses.iter().rev().map(up).collect();
+        match self.answers {
+            Some([key, tab, shift]) if forget && all.contains(&(KEY_RELEASE_EVENT, key)) => {
+                let answer = (KEY_RELEASE_EVENT, key);
+                all.into_iter()
+                    .filter(|&release| release != answer)
+                    .chain([(KEY_PRESS_EVENT, tab), (KEY_RELEASE_EVENT, tab)])
+                    .chain([(KEY_PRESS_EVENT, shift), (KEY_PRESS_EVENT, tab)])
+                    .chain([(KEY_RELEASE_EVENT, tab), (KEY_RELEASE_EVENT, shift)])
+                    .chain([answer])
+                    .collect()
+            }
+            _ => all,
+        }
+    }
+
+    /// Let go of all that was pressed, and wait until the server has it: an error
+    /// closes the connection next, and what it hasn't read by then is lost.
+    fn let_go(&mut self, forget: bool) -> Result<()> {
+        send_releases(self.conn, &self.releases(forget))?;
+        self.conn.get_input_focus()?.reply()?;
+        self.confirmed();
+        Ok(())
+    }
+
     /// The server took every release: nothing is owed after abandon.
     fn confirmed(&mut self) {
         self.presses.clear();
@@ -3667,22 +3701,28 @@ impl Drop for Delivered<'_> {
         let Some(action) = action::current().filter(|action| action.is_abandoned()) else {
             // A deadline or focus steal can veto the next press in a chord
             // without closing the connection. Release the admitted prefix.
-            let _ = self.release_held();
+            let _ = match self.answers {
+                Some(_) => self.let_go(true),
+                None => self.release_held(),
+            };
             settle_synthetic_events(self.conn);
             return;
         };
-        let presses: Vec<_> = self.presses.drain(..).collect();
-        let release = move |conn: &RustConnection| -> Result<()> {
-            use x11rb::protocol::xtest::ConnectionExt as _;
-            for &(kind, detail, _) in presses.iter().rev() {
-                conn.xtest_fake_input(kind, detail, 0, x11rb::NONE, 0, 0, 0)?;
-            }
-            Ok(())
-        };
+        let releases = self.releases(true);
+        self.confirmed();
+        let release = move |conn: &RustConnection| send_releases(conn, &releases);
         if let Err(error) = send_abandoned(action, release) {
             tracing::warn!("releasing the input of an abandoned call failed: {error:#}");
         }
     }
+}
+
+fn send_releases(conn: &RustConnection, releases: &[(u8, u8)]) -> Result<()> {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    for &(kind, detail) in releases {
+        conn.xtest_fake_input(kind, detail, 0, x11rb::NONE, 0, 0, 0)?;
+    }
+    Ok(())
 }
 
 /// Run `send` on a fresh connection for an abandoned call whose own
@@ -4077,8 +4117,10 @@ pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> 
         return send(text);
     }
     shell_dialog::refuse_too_long(text)?;
+    shell_dialog::refuse_while_asking()?;
     let look_and_send = |key: &str| {
-        send_key_xtest(shell_dialog::name_of(key), &[])?;
+        // On the text's connection: the call keeps each one it opened until it ends.
+        send_key_xtest_on(&conn, shell_dialog::name_of(key), &[])?;
         pause_unless_zero(pacing.gap());
         Ok(())
     };
@@ -4222,27 +4264,28 @@ impl Drop for CapsLockOff<'_> {
     }
 }
 
-/// Move the keyboard to the next button and back, which makes the one a key is
-/// down on forget it (see `shell_dialog::tap`).
-fn tab_there_and_back(conn: &RustConnection, mapping: &GetKeyboardMappingReply) -> Result<()> {
-    use x11rb::protocol::xtest::ConnectionExt as _;
+/// The keys that make a question's button forget another one ([`Delivered::releases`]).
+fn tab_and_shift(mapping: &GetKeyboardMappingReply) -> Result<[u8; 2]> {
     let code = |name| {
         char_to_keycode_shift(mapping, key_name_to_keysym(name)?)
             .map(|(code, _)| code)
             .ok_or_else(|| anyhow!("this keyboard has no {name}"))
     };
-    let (tab, shift) = (code("tab")?, code("shift")?);
-    for (kind, kc) in [
-        (KEY_PRESS_EVENT, tab),
-        (KEY_RELEASE_EVENT, tab),
-        (KEY_PRESS_EVENT, shift),
-        (KEY_PRESS_EVENT, tab),
-        (KEY_RELEASE_EVENT, tab),
-        (KEY_RELEASE_EVENT, shift),
-    ] {
-        conn.xtest_fake_input(kind, kc, 0, x11rb::NONE, 0, 0, 0)?;
+    Ok([code("tab")?, code("shift")?])
+}
+
+/// The keys that answer a question of the desktop's own: Space, Return, Escape
+/// and the keypad's Enter.
+const ANSWERS: [u32; 4] = [0x20, 0xFF0D, 0xFF1B, 0xFF8D];
+
+/// The keysym of a modifier. It's held around a key or a click with nothing
+/// looking at it, so not one of [`ANSWERS`].
+fn modifier_to_keysym(name: &str) -> Result<u32> {
+    let keysym = key_name_to_keysym(name)?;
+    if ANSWERS.contains(&keysym) {
+        bail!("{name} is no modifier: press it by itself");
     }
-    Ok(())
+    Ok(keysym)
 }
 
 /// Press a named key (with optional modifiers) into whatever window holds X
@@ -4260,8 +4303,12 @@ fn tab_there_and_back(conn: &RustConnection, mapping: &GetKeyboardMappingReply) 
 /// that lack a keysym borrow a spare keycode via
 /// [`keycode_for_keysym`]; the returned guards restore the map on drop.
 pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
-    use x11rb::protocol::xtest::ConnectionExt as _;
     let (conn, _) = connect_x11_for_input()?;
+    send_key_xtest_on(&conn, key, modifiers)
+}
+
+fn send_key_xtest_on(conn: &RustConnection, key: &str, modifiers: &[&str]) -> Result<()> {
+    use x11rb::protocol::xtest::ConnectionExt as _;
     let mut mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
 
     // Resolve modifier keycodes first. Keep any spare-keycode remap guards alive
@@ -4269,8 +4316,8 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     let mut guards = Vec::new();
     let mut mod_keycodes = Vec::new();
     for m in modifiers {
-        let ks = key_name_to_keysym(m)?;
-        let (kc, guard) = keycode_for_keysym(&conn, &mut mapping, ks, m)?;
+        let ks = modifier_to_keysym(m)?;
+        let (kc, guard) = keycode_for_keysym(conn, &mut mapping, ks, m)?;
         if let Some(g) = guard {
             guards.push(g);
         }
@@ -4288,7 +4335,7 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     let (keycode, needs_shift) = match char_to_keycode_shift(&mapping, keysym) {
         Some(found) => found,
         None => {
-            let (kc, guard) = keycode_for_keysym(&conn, &mut mapping, keysym, key)?;
+            let (kc, guard) = keycode_for_keysym(conn, &mut mapping, keysym, key)?;
             if let Some(g) = guard {
                 guards.push(g);
             }
@@ -4311,11 +4358,17 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
         None
     };
 
-    // On a desktop that draws its own questions, these answer one that comes up
-    // while they are on their way.
-    const ANSWERS: [u32; 4] = [0x20, 0xFF0D, 0xFF1B, 0xFF8D];
     let held: Vec<u8> = mod_keycodes.into_iter().chain(auto_shift_kc).collect();
-    let delivered = RefCell::new(Delivered::new(&conn));
+    // On a desktop that draws its own questions, one can come up while such a key
+    // is on its way.
+    let answers = (shell_dialog::draws_questions() && ANSWERS.contains(&keysym))
+        .then(|| tab_and_shift(&mapping))
+        .transpose()?
+        .map(|[tab, shift]| [keycode, tab, shift]);
+    shell_dialog::refuse_while_asking()?;
+    let down = shell_dialog::key_down();
+    let delivered = RefCell::new(Delivered::new(conn));
+    delivered.borrow_mut().answers = answers;
     // Press modifiers (+ auto-Shift), tap the key, release in reverse order.
     let press = || -> Result<()> {
         for &kc in held.iter().chain([&keycode]) {
@@ -4327,32 +4380,16 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
         conn.get_input_focus()?.reply()?;
         Ok(())
     };
-    let let_go = |forget: bool| -> Result<()> {
-        let mut delivered = delivered.borrow_mut();
-        if forget {
-            for &kc in held.iter().rev() {
-                conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)?;
-                delivered.released(KEY_RELEASE_EVENT, kc);
-            }
-            tab_there_and_back(&conn, &mapping)?;
-        }
-        delivered.release_held()?;
-        // An error closes the connection next, and what the server hasn't read
-        // by then is lost: the key would stay down.
-        conn.get_input_focus()?.reply()?;
-        delivered.confirmed();
-        Ok(())
-    };
-    shell_dialog::refuse_while_asking()?;
-    if shell_dialog::draws_questions() && ANSWERS.contains(&keysym) {
-        shell_dialog::tap(press, let_go)?;
+    let let_go = |forget| delivered.borrow_mut().let_go(forget);
+    if answers.is_some() {
+        shell_dialog::tap(&down, press, let_go)?;
     } else {
-        let _down = shell_dialog::key_down();
         press()?;
         hold_unverified_tap(KEY_DELAY_MS);
         let_go(false)?;
     }
     drop(delivered);
+    drop(down);
 
     // Round-trip so the server actually PROCESSES (delivers) the injected XTEST
     // key events before this function returns and drops its short-lived
@@ -4405,7 +4442,7 @@ pub fn send_click_xtest_desktop_with_modifiers(
     let mut guards = Vec::new();
     let mut modifier_keycodes = Vec::new();
     for modifier in modifiers {
-        let keysym = key_name_to_keysym(modifier)?;
+        let keysym = modifier_to_keysym(modifier)?;
         let (keycode, guard) = keycode_for_keysym(&conn, &mut mapping, keysym, modifier)?;
         if let Some(guard) = guard {
             guards.push(guard);
@@ -4425,6 +4462,13 @@ pub fn send_click_xtest_desktop_with_modifiers(
         admitted(|| conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x as i16, y as i16, 0))?;
         let count = count.max(1);
         for click_index in 0..count {
+            if shell_dialog::ending() {
+                bail!("the driver was stopped between two clicks");
+            }
+            // Nothing is pressed with a wheel, which is buttons 4 to 7 here.
+            if button <= 3 {
+                shell_dialog::refuse_at_the_press()?;
+            }
             let press = delivered.press(BUTTON_PRESS_EVENT, button, || {
                 conn.xtest_fake_input(BUTTON_PRESS_EVENT, button, 0, root, x as i16, y as i16, 0)
             })?;
@@ -4518,7 +4562,7 @@ pub fn send_drag_xtest_desktop_with_modifiers(
     let mut guards = Vec::new();
     let mut modifier_keycodes = Vec::new();
     for modifier in modifiers {
-        let keysym = key_name_to_keysym(modifier)?;
+        let keysym = modifier_to_keysym(modifier)?;
         let (keycode, guard) = keycode_for_keysym(&conn, &mut mapping, keysym, modifier)?;
         if let Some(guard) = guard {
             guards.push(guard);
@@ -4547,6 +4591,7 @@ pub fn send_drag_xtest_desktop_with_modifiers(
                 0,
             )
         })?;
+        shell_dialog::refuse_at_the_press()?;
         delivered.press(BUTTON_PRESS_EVENT, button, || {
             conn.xtest_fake_input(
                 BUTTON_PRESS_EVENT,
@@ -4578,9 +4623,7 @@ pub fn send_drag_xtest_desktop_with_modifiers(
                 )
             })?;
             conn.flush()?;
-            if delay > 0 {
-                crate::interaction::pause(Duration::from_millis(delay));
-            }
+            shell_dialog::pause_until_ending(Duration::from_millis(delay));
         }
         conn.xtest_fake_input(
             BUTTON_RELEASE_EVENT,
@@ -4889,6 +4932,63 @@ mod admission_tests {
     }
 
     #[test]
+    fn a_key_that_a_question_may_have_is_forgotten_before_it_comes_up() {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        const CTRL: u8 = 37;
+        const RETURN: u8 = 36;
+        const TAB: u8 = 23;
+        const SHIFT: u8 = 50;
+        let (_server, display) = private_display();
+        let _display = crate::test_env::x11_display(&display);
+        let (conn, _) = RustConnection::connect(None).unwrap();
+        let press = |keys: &mut Delivered, key| {
+            let send = || conn.xtest_fake_input(KEY_PRESS_EVENT, key, 0, x11rb::NONE, 0, 0, 0);
+            keys.press(KEY_PRESS_EVENT, key, send).unwrap();
+            conn.get_input_focus().unwrap().reply().unwrap();
+        };
+        let (down, up) = (KEY_PRESS_EVENT, KEY_RELEASE_EVENT);
+
+        let action = action::Action::new(Duration::from_secs(60));
+        let bound = action::bind(action.clone());
+        let mut keys = Delivered::new(&conn);
+        keys.answers = Some([RETURN, TAB, SHIFT]);
+        press(&mut keys, CTRL);
+        // It never went down: no other key goes out for it.
+        assert_eq!(keys.releases(true), [(up, CTRL)]);
+        press(&mut keys, RETURN);
+        assert_eq!(keys.releases(false), [(up, RETURN), (up, CTRL)]);
+        let forgotten = [
+            (up, CTRL),
+            (down, TAB),
+            (up, TAB),
+            (down, SHIFT),
+            (down, TAB),
+            (up, TAB),
+            (up, SHIFT),
+            (up, RETURN),
+        ];
+        assert_eq!(keys.releases(true), forgotten);
+
+        // An abandoned call lets go of all of them too.
+        action.abandon();
+        drop(keys);
+        drop(bound);
+        let held = conn.query_keymap().unwrap().reply().unwrap().keys;
+        assert_eq!(held, [0; 32]);
+    }
+
+    #[test]
+    fn a_key_that_answers_is_no_modifier() {
+        let (_server, display) = private_display();
+        let _display = crate::test_env::x11_display(&display);
+        for name in ["return", "space", "esc"] {
+            let error = send_key_xtest("a", &["ctrl", name]).unwrap_err();
+            assert!(error.to_string().contains("no modifier"), "{error}");
+        }
+        send_key_xtest("a", &["ctrl"]).unwrap();
+    }
+
+    #[test]
     fn a_drag_abandoned_after_its_press_still_releases_the_button() {
         let (_server, display) = private_display();
         let _display = crate::test_env::x11_display(&display);
@@ -4925,10 +5025,16 @@ mod admission_tests {
     fn gives_input_until_it_is_ended() {
         let display = std::env::var("ENDED_ON").unwrap();
         let _display = crate::test_env::x11_display(&display);
-        let done = if std::env::var("ENDED_AT").unwrap() == "a letter" {
-            send_type_text_xtest_paced(&"a".repeat(2000), TypePacing { delay_ms: 50 })
-        } else {
-            send_drag_xtest_desktop_with_modifiers(10, 10, 200, 200, 1, 20_000, 400, &["shift"])
+        let drag = |ms, steps| {
+            send_drag_xtest_desktop_with_modifiers(10, 10, 200, 200, 1, ms, steps, &["shift"])
+        };
+        let done = match std::env::var("ENDED_AT").unwrap().as_str() {
+            "a letter" => {
+                send_type_text_xtest_paced(&"a".repeat(2000), TypePacing { delay_ms: 50 })
+            }
+            "a wheel" => send_click_xtest_desktop(10, 10, 4, 200),
+            "a drag in one step" => drag(10_000, 1),
+            _ => drag(20_000, 400),
         };
         // Whoever started it ends it, however its input ended.
         eprintln!("{done:?}");
@@ -4943,10 +5049,13 @@ mod admission_tests {
         let down = || {
             let keys = conn.query_keymap().unwrap().reply().unwrap().keys;
             let mask = conn.query_pointer(root).unwrap().reply().unwrap().mask;
-            keys.iter().any(|&held| held != 0) || mask.contains(KeyButMask::BUTTON1)
+            keys.iter().any(|&held| held != 0)
+                || mask.contains(KeyButMask::BUTTON1)
+                || mask.contains(KeyButMask::BUTTON4)
         };
+        let ways = ["a drag", "a drag in one step", "a wheel"];
         // A letter is down for a moment only, so more than one try.
-        for at in ["a letter", "a letter", "a letter", "a letter", "a drag"] {
+        for at in ["a letter"; 4].into_iter().chain(ways) {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["gives_input_until_it_is_ended", "--ignored"])
                 .envs([("ENDED_ON", display.as_str()), ("ENDED_AT", at)])

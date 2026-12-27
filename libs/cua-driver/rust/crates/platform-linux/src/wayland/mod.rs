@@ -4294,6 +4294,8 @@ fn libei_click_point(x: i32, y: i32, count: u32, button: u8) -> anyhow::Result<(
         if i > 0 {
             crate::interaction::pause(std::time::Duration::from_millis(80));
         }
+        // One may have come up since the last look.
+        look_for_a_question()?;
         libei::click(x as f64, y as f64, btn)?;
     }
     record_synth_cursor(x, y);
@@ -4375,6 +4377,7 @@ fn libei_type_text(text: &str) -> anyhow::Result<()> {
     let typed = if shell_dialog::draws_questions() {
         shell_dialog::refuse_too_long(text).map_err(text_keys::refused)?;
         let desktop = libei::check_text(text)?;
+        look_for_a_question()?;
         shell_dialog::type_in_parts(
             text,
             |key| libei_press_key(shell_dialog::name_of(key)),
@@ -4434,7 +4437,7 @@ fn libei_tap(modifiers: &[u32], key: u32) -> anyhow::Result<()> {
     let up = |forget| libei::key_sequence(&keys_up(modifiers, key, forget));
     look_for_a_question()?;
     let tapped = if shell_dialog::draws_questions() && ANSWERS.contains(&key) {
-        shell_dialog::tap(|| libei::key_sequence(&down), up)
+        shell_dialog::tap(&shell_dialog::key_down(), || libei::key_sequence(&down), up)
     } else {
         libei::key_sequence(&[down, keys_up(modifiers, key, false)].concat())
     };
