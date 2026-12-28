@@ -145,7 +145,7 @@ fn windows() -> Vec<isize> {
         TRUE
     }
     unsafe extern "system" fn top(window: HWND, found: LPARAM) -> BOOL {
-        child(window, found);
+        let _ = child(window, found);
         let _ = EnumChildWindows(Some(window), Some(child), found);
         TRUE
     }
@@ -275,7 +275,7 @@ mod tests {
     use super::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, HWND_TOPMOST, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DestroyWindow, HWND_TOPMOST, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     #[test]
@@ -285,7 +285,7 @@ mod tests {
                 Default::default(),
                 w!("STATIC"),
                 w!("left as it was"),
-                WS_OVERLAPPEDWINDOW,
+                WS_POPUP | WS_VISIBLE,
                 0,
                 0,
                 200,
@@ -301,7 +301,16 @@ mod tests {
             // As the guards do, with nobody there to end them.
             std::mem::forget(crate::input::NoActivateGuard::arm(window));
             note(window, Change::Topmost);
-            SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE).unwrap();
+            SetWindowPos(
+                window,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+            .unwrap();
             std::mem::forget(crate::uia::fg_bypass::DisabledHwndGuard::disable(window));
             assert_ne!(style() & WS_EX_TOPMOST.0 as isize, 0);
             assert!(!IsWindowEnabled(window).as_bool());
