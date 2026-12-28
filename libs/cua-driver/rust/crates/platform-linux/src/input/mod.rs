@@ -4460,15 +4460,7 @@ pub fn send_click_xtest_desktop_with_modifiers(
         // Absolute pointer warp (MotionNotify, detail=0 => absolute) so the
         // button events that follow are delivered at (x, y).
         admitted(|| conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x as i16, y as i16, 0))?;
-        let count = count.max(1);
-        for click_index in 0..count {
-            if shell_dialog::ending() {
-                bail!("the driver was stopped between two clicks");
-            }
-            // Nothing is pressed with a wheel, which is buttons 4 to 7 here.
-            if button <= 3 {
-                shell_dialog::refuse_at_the_press()?;
-            }
+        let mut click = || -> Result<()> {
             let press = delivered.press(BUTTON_PRESS_EVENT, button, || {
                 conn.xtest_fake_input(BUTTON_PRESS_EVENT, button, 0, root, x as i16, y as i16, 0)
             })?;
@@ -4478,10 +4470,27 @@ pub fn send_click_xtest_desktop_with_modifiers(
             conn.xtest_fake_input(BUTTON_RELEASE_EVENT, button, 0, root, x as i16, y as i16, 0)?
                 .check()?;
             delivered.released(BUTTON_RELEASE_EVENT, button);
-            if click_index + 1 < count {
-                // Keep the existing gap between completed click pairs.
-                crate::interaction::pause(Duration::from_millis(DOUBLE_CLICK_DELAY_MS));
+            Ok(())
+        };
+        let count = u32::try_from(count.max(1)).unwrap_or(u32::MAX);
+        let gap = Duration::from_millis(DOUBLE_CLICK_DELAY_MS);
+        if button <= 3 {
+            return shell_dialog::click_in_a_row(
+                count,
+                gap,
+                shell_dialog::refuse_at_the_press,
+                click,
+            );
+        }
+        // Nothing is pressed with a wheel, which is buttons 4 to 7 here.
+        for index in 0..count {
+            if index > 0 {
+                crate::interaction::pause(gap);
             }
+            if shell_dialog::ending() {
+                bail!("the driver was stopped between two clicks");
+            }
+            click()?;
         }
         Ok(())
     })();

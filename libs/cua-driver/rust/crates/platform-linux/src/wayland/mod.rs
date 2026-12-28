@@ -4290,14 +4290,12 @@ fn libei_click_point(x: i32, y: i32, count: u32, button: u8) -> anyhow::Result<(
     look_for_a_question()?;
     let btn = cua_button_to_libei(button);
     libei::move_absolute(x as f64, y as f64)?;
-    for i in 0..count.max(1) {
-        if i > 0 {
-            crate::interaction::pause(std::time::Duration::from_millis(80));
-        }
-        // One may have come up since the last look.
-        look_for_a_question()?;
-        libei::click(x as f64, y as f64, btn)?;
-    }
+    // One may have come up since the last look.
+    let gap = std::time::Duration::from_millis(80);
+    shell_dialog::click_in_a_row(count.max(1), gap, look_for_a_question, || {
+        crate::input::action::admit(|| ())?;
+        libei::click(x as f64, y as f64, btn)
+    })?;
     record_synth_cursor(x, y);
     Ok(())
 }
@@ -4437,7 +4435,9 @@ fn libei_tap(modifiers: &[u32], key: u32) -> anyhow::Result<()> {
     let up = |forget| libei::key_sequence(&keys_up(modifiers, key, forget));
     look_for_a_question()?;
     let tapped = if shell_dialog::draws_questions() && ANSWERS.contains(&key) {
+        let since = std::time::Instant::now();
         shell_dialog::tap(&shell_dialog::key_down(), || libei::key_sequence(&down), up)
+            .and_then(|()| shell_dialog::refuse_if_repeated(since))
     } else {
         libei::key_sequence(&[down, keys_up(modifiers, key, false)].concat())
     };
