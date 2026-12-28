@@ -755,11 +755,16 @@ fn run_calloop(context: reis::ei::Context, rx: Receiver<Cmd>) -> anyhow::Result<
         if !pending.is_empty() {
             let mut still = Vec::with_capacity(pending.len());
             for (cmd, queued) in pending.drain(..) {
+                let ready = state.cmd_ready(&cmd);
+                // A click comes right after a look at the desktop, and a move that
+                // waited for the same device. Later it could hit a question.
+                let late = queued.elapsed() >= REPLY_WAIT
+                    || (!ready && matches!(cmd, Cmd::Click { .. }));
                 if state.text_job.is_some() {
                     still.push((cmd, queued));
-                } else if queued.elapsed() >= REPLY_WAIT {
+                } else if late {
                     state.expire_command(cmd);
-                } else if state.cmd_ready(&cmd) {
+                } else if ready {
                     state.handle_command(cmd);
                 } else {
                     still.push((cmd, queued));
@@ -1136,13 +1141,15 @@ impl EisState {
         }
     }
 
-    /// A command that waited longer than its caller: fail it without running it.
+    /// A command that waited longer than its caller, or a click without its
+    /// pointer: fail it without running it.
     fn expire_command(&self, cmd: Cmd) {
         let detail = match &cmd {
             Cmd::WaitReady { interface, .. } => {
                 format!("no resumed EIS {interface} device negotiated within 20s")
             }
             Cmd::TypeText { .. } | Cmd::CheckText { .. } => refused(NOT_READY).to_string(),
+            Cmd::Click { .. } => "the pointer went away right before the click".to_string(),
             _ => NOT_READY.to_string(),
         };
         if let Some(reply) = cmd.into_reply() {

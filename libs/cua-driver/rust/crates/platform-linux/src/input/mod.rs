@@ -4894,7 +4894,9 @@ mod admission_tests {
     fn private_display() -> (Server, String) {
         let mut server = Server(
             std::process::Command::new("Xvfb")
-                .args(["-displayfd", "1", "-nolisten", "tcp"])
+                // Else it starts anew when its last client leaves, and refuses
+                // whoever comes meanwhile.
+                .args(["-displayfd", "1", "-noreset", "-nolisten", "tcp"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()

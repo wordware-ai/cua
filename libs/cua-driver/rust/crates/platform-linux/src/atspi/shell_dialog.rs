@@ -140,10 +140,16 @@ fn clicks(
     mut click: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     let until = Instant::now() + tried_for;
+    // Nothing is in a row yet, but with one try only, a modifier is held.
+    let first = if tried_for.is_zero() {
+        HELD
+    } else {
+        LOOK_BUDGET
+    };
     let mut given = 0;
     let mut click = || click().inspect(|()| given += 1);
     let done = loop {
-        match one_row(count, gap, &quiet_within, &mut click) {
+        match one_row(count, gap, first, &quiet_within, &mut click) {
             Ok(true) => return Ok(()),
             Ok(false) if Instant::now() + APART < until => pause_until_ending(APART),
             Ok(false) => break anyhow!("the desktop is too slow to click on: it didn't say in time whether it asks the person something"),
@@ -156,10 +162,12 @@ fn clicks(
     bail!("{done:#}; clicks that went out before that, each maybe on its own: {given}")
 }
 
-/// Give the clicks once, or as many as go near enough to each other.
+/// Give the clicks once, or as many as go near enough to each other. The look
+/// before the first may take as long as `first`.
 fn one_row(
     count: u32,
     gap: Duration,
+    first: Duration,
     quiet_within: impl Fn(Duration) -> Result<bool>,
     mut click: impl FnMut() -> Result<()>,
 ) -> Result<bool> {
@@ -168,11 +176,13 @@ fn one_row(
         if last.is_some() {
             crate::interaction::pause(gap);
         }
-        let left = last.map_or(HELD, |last| IN_A_ROW.saturating_sub(last.elapsed()));
+        let left = last.map_or(first, |last| IN_A_ROW.saturating_sub(last.elapsed()));
+        let quiet = quiet_within(left)?;
+        // A SIGTERM can come during the look.
         if ending() {
             bail!("the driver was stopped between two clicks");
         }
-        if !quiet_within(left)? || last.is_some_and(|last| last.elapsed() > IN_A_ROW) {
+        if !quiet || last.is_some_and(|last| last.elapsed() > IN_A_ROW) {
             return Ok(false);
         }
         let down = Instant::now();
@@ -229,20 +239,25 @@ pub(crate) fn refuse_if_repeated(down: Instant) -> Result<()> {
     let Some(shell) = session_shell() else {
         return Ok(());
     };
+    repeated_by(shell, down, || look(shell, LOOK_BUDGET, false))
+}
+
+#[cfg(feature = "portal-input")]
+fn repeated_by(shell: &str, down: Instant, look: impl Fn() -> Result<bool>) -> Result<()> {
     let asked = Instant::now();
-    let mut asking = look(shell, LOOK_BUDGET, false);
-    // A busy one may answer before it lets go of the key, but not twice.
-    if asked.elapsed() >= ARRIVES {
-        asking = look(shell, LOOK_BUDGET, false);
+    let mut asking = look();
+    // A busy one may answer before it lets go of the key, but not twice. And one
+    // look can fail with nothing up.
+    let sure = matches!(asking, Ok(up) if up || asked.elapsed() < ARRIVES);
+    if !sure {
+        asking = look();
     }
     if down.elapsed() >= REPEATS {
         bail!(
             "{shell} stood still while this key was down, so it may have gone out more than once"
         );
     }
-    // One look can fail with nothing up.
-    refuse_if(shell, Ok(asking.unwrap_or(false)))
-        .map_err(|error| anyhow!("{error:#}; this key has gone out"))
+    refuse_if(shell, asking).map_err(|error| anyhow!("{error:#}; this key has gone out"))
 }
 
 /// Tap a key that could answer a question, once [`refuse_while_asking`] found
@@ -812,6 +827,47 @@ mod tests {
         let (asking, looks) = quiet(ARRIVES, &[Ok(false), Ok(true)]);
         assert!(asking.unwrap_err().contains("asking the person"));
         assert_eq!(looks, 2);
+    }
+
+    #[test]
+    fn only_with_a_modifier_held_is_the_first_look_a_short_one() {
+        let first_look = |tried_for| {
+            let budget = Cell::new(Duration::ZERO);
+            let looked = |left| {
+                budget.set(left);
+                Err(anyhow!("asking"))
+            };
+            clicks(2, Duration::ZERO, tried_for, looked, || Ok(())).unwrap_err();
+            budget.get()
+        };
+        assert_eq!(first_look(CLICKS_TRIED_FOR), LOOK_BUDGET);
+        assert_eq!(first_look(Duration::ZERO), HELD);
+    }
+
+    #[cfg(feature = "portal-input")]
+    #[test]
+    fn a_question_seen_after_a_key_is_not_forgotten() {
+        // Whether typing goes on after what the looks say, the first after `slow`,
+        // and how many there were.
+        let after = |slow: Duration, answers: &[Option<bool>]| {
+            let looks = Cell::new(0);
+            let result = repeated_by("gnome-shell", Instant::now(), || {
+                let look = looks.replace(looks.get() + 1);
+                if look == 0 {
+                    std::thread::sleep(slow);
+                }
+                answers[look].ok_or_else(|| anyhow!("odd"))
+            });
+            (result.is_ok(), looks.get())
+        };
+        let nothing = Duration::ZERO;
+        assert_eq!(after(nothing, &[Some(false)]), (true, 1));
+        assert_eq!(after(ARRIVES, &[Some(false), Some(false)]), (true, 2));
+        assert_eq!(after(ARRIVES, &[Some(true)]), (false, 1));
+        assert_eq!(after(ARRIVES, &[Some(false), Some(true)]), (false, 2));
+        assert_eq!(after(nothing, &[None, Some(false)]), (true, 2));
+        assert_eq!(after(nothing, &[None, None]), (false, 2));
+        assert_eq!(after(REPEATS, &[Some(false), Some(false)]), (false, 2));
     }
 
     #[test]
