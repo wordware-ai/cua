@@ -758,8 +758,8 @@ fn run_calloop(context: reis::ei::Context, rx: Receiver<Cmd>) -> anyhow::Result<
                 let ready = state.cmd_ready(&cmd);
                 // A click comes right after a look at the desktop, and a move that
                 // waited for the same device. Later it could hit a question.
-                let late = queued.elapsed() >= REPLY_WAIT
-                    || (!ready && matches!(cmd, Cmd::Click { .. }));
+                let late =
+                    queued.elapsed() >= REPLY_WAIT || (!ready && matches!(cmd, Cmd::Click { .. }));
                 if state.text_job.is_some() {
                     still.push((cmd, queued));
                 } else if late {

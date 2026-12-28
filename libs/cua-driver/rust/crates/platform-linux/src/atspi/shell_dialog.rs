@@ -46,7 +46,6 @@ const HELD: Duration = Duration::from_millis(400);
 
 /// From here on a key that is still down repeats, in GNOME unless the person set
 /// it shorter.
-#[cfg(feature = "portal-input")]
 const REPEATS: Duration = Duration::from_millis(500);
 
 /// How far apart two clicks in a row may go down. The desktop takes them for two
@@ -277,6 +276,7 @@ fn tap_and_look(
     press: impl FnOnce() -> Result<()>,
     let_go: impl FnOnce(bool) -> Result<()>,
 ) -> Result<()> {
+    let since = Instant::now();
     let pressed = press().and_then(|()| {
         let down = Instant::now();
         let mut answered = false;
@@ -293,9 +293,15 @@ fn tap_and_look(
         }
     });
     let up = let_go(pressed.is_err());
+    // A shell that stands still lets go of it late.
+    let times = if since.elapsed() < REPEATS {
+        ""
+    } else {
+        ", even more than once"
+    };
     pressed
         .and(up)
-        .map_err(|error| anyhow!("{error:#}; this key may have gone out"))
+        .map_err(|error| anyhow!("{error:#}; this key may have gone out{times}"))
 }
 
 /// Whether a SIGTERM came: what is down goes up, and nothing else goes down.
@@ -827,6 +833,17 @@ mod tests {
         let (asking, looks) = quiet(ARRIVES, &[Ok(false), Ok(true)]);
         assert!(asking.unwrap_err().contains("asking the person"));
         assert_eq!(looks, 2);
+    }
+
+    #[test]
+    fn a_key_let_go_of_late_may_have_gone_out_more_than_once() {
+        let late = |_| {
+            std::thread::sleep(REPEATS);
+            Ok(())
+        };
+        let error = tap_and_look(|_| Err(anyhow!("asking")), || Ok(()), late).unwrap_err();
+        let error = error.to_string();
+        assert!(error.ends_with("gone out, even more than once"), "{error}");
     }
 
     #[test]
