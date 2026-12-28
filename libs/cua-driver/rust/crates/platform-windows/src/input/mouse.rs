@@ -443,7 +443,7 @@ fn post_drag_on(
     dispatch.admit()?;
     post(WM_MOUSEMOVE, 0, last)?;
     note(target, Change::Pressed);
-    post(down, flag as usize, last)?;
+    post(down, flag as usize, last).inspect_err(|_| undone(target, Change::Pressed))?;
     let steps = steps.max(1);
     let result = (|| -> Result<()> {
         sleep(Duration::from_millis(CLICK_DELAY_MS));
@@ -849,7 +849,7 @@ fn send_click_synthesized_mods_impl(
         // poll GetKeyState (WPF, Chromium) observe the held state, then released
         // after the click loop below.
         let (mod_downs, mod_ups) = crate::input::keyboard::modifier_hold_inputs(modifiers);
-        let holding = Holding::begin();
+        let holding = Holding::begin(up_flag, modifiers);
         let mut sent_ok = true;
         if !mod_downs.is_empty() {
             let sent = SendInput(&mod_downs, std::mem::size_of::<INPUT>() as i32);
@@ -869,6 +869,10 @@ fn send_click_synthesized_mods_impl(
             let events = [move_input, down_input, up_input];
             let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
             if sent as usize != events.len() {
+                // Records insert in order: it may have gone down and not up.
+                if sent == 2 && SendInput(&[up_input], std::mem::size_of::<INPUT>() as i32) != 1 {
+                    holding.stays();
+                }
                 sent_ok = false;
                 break;
             }
@@ -883,7 +887,10 @@ fn send_click_synthesized_mods_impl(
             if released as usize != mod_ups.len() {
                 // A second release attempt is safe and reduces the chance of a
                 // partially inserted chord leaving system modifier state held.
-                let _ = SendInput(&mod_ups, std::mem::size_of::<INPUT>() as i32);
+                let again = SendInput(&mod_ups, std::mem::size_of::<INPUT>() as i32);
+                if again as usize != mod_ups.len() {
+                    holding.stays();
+                }
                 sent_ok = false;
             }
         }
@@ -1228,17 +1235,21 @@ fn send_drag_synthesized_impl(
             }
         }
 
+        // Every way out from here lets go first, or says that it couldn't.
+        let holding = Holding::begin(up_flag, modifiers);
+
         // Release the held modifiers, retrying once like the click path so a
         // partially inserted release does not leave system key state held.
         let release_modifiers = || {
             let size = std::mem::size_of::<INPUT>() as i32;
-            mod_ups.is_empty()
+            let released = mod_ups.is_empty()
                 || SendInput(&mod_ups, size) as usize == mod_ups.len()
-                || SendInput(&mod_ups, size) as usize == mod_ups.len()
+                || SendInput(&mod_ups, size) as usize == mod_ups.len();
+            if !released {
+                holding.stays();
+            }
+            released
         };
-
-        // Every way out from here lets go first.
-        let _holding = Holding::begin();
 
         // 0. Hold the modifiers before the press.
         if !mod_downs.is_empty() {
@@ -1322,6 +1333,9 @@ fn send_drag_synthesized_impl(
         let release = [make_input(ntx, nty, up_flag)];
         let released = SendInput(&release, std::mem::size_of::<INPUT>() as i32) == 1
             || SendInput(&release, std::mem::size_of::<INPUT>() as i32) == 1;
+        if !released {
+            holding.stays();
+        }
 
         // Brief settle, so a target that samples live key state while handling
         // the button release still sees the modifiers held. Then release them

@@ -1808,7 +1808,7 @@ fn scanned_key_input(vk: VIRTUAL_KEY, scan: u32, up: bool) -> INPUT {
     }
 }
 
-fn modifier_vk(name: &str) -> Option<VIRTUAL_KEY> {
+pub(crate) fn modifier_vk(name: &str) -> Option<VIRTUAL_KEY> {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     match name.to_lowercase().as_str() {
         "ctrl" | "control" => Some(VK_CONTROL),

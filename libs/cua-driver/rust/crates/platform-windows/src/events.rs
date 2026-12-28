@@ -109,11 +109,12 @@ fn visible_window_bounds(hwnd: HWND) -> Option<RectBounds> {
     raw_window_bounds(hwnd).filter(|&(_, _, w, h)| w >= 2 && h >= 2)
 }
 
-/// What a drag and drop shows beside the pointer. It comes with the Driver's own
-/// drag, and nothing else has changed.
+/// What a drag and drop shows beside the pointer. While the Driver drags, it
+/// comes with that, and nothing else has changed.
 #[cfg(target_os = "windows")]
 fn is_drag_picture(hwnd: HWND) -> bool {
-    crate::input::delivery::read_class_name(hwnd.0 as u64) == "SysDragImage"
+    crate::put_back::holding()
+        && crate::input::delivery::read_class_name(hwnd.0 as u64) == "SysDragImage"
 }
 
 #[cfg(target_os = "windows")]
