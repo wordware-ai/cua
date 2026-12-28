@@ -33,6 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOPMOST,
 };
 
+use crate::put_back::{note, undone, Change, Holding};
+
 const MK_LBUTTON: u32 = 0x0001;
 const MK_MBUTTON: u32 = 0x0010;
 const MK_RBUTTON: u32 = 0x0002;
@@ -42,7 +44,7 @@ const CLICK_DELAY_MS: u64 = 35;
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
 
-struct SuspendedThread(Owned<HANDLE>);
+struct SuspendedThread(Owned<HANDLE>, HWND);
 
 impl SuspendedThread {
     fn suspend(hwnd: HWND) -> windows::core::Result<Option<Self>> {
@@ -55,10 +57,12 @@ impl SuspendedThread {
             return Ok(None);
         };
         let handle = unsafe { Owned::new(handle) };
+        note(hwnd, Change::Paused);
         if unsafe { Threading::SuspendThread(*handle) } == u32::MAX {
+            undone(hwnd, Change::Paused);
             return Ok(None);
         }
-        let suspended = Self(handle);
+        let suspended = Self(handle, hwnd);
         let mut context = AlignedContext(CONTEXT::default());
         #[cfg(target_arch = "x86_64")]
         {
@@ -79,6 +83,7 @@ impl SuspendedThread {
         if unsafe { Threading::ResumeThread(*self.0) } == u32::MAX {
             return Err(Error::from_win32());
         }
+        undone(self.1, Change::Paused);
         drop(unsafe { std::ptr::read(&std::mem::ManuallyDrop::new(self).0) });
         Ok(())
     }
@@ -87,6 +92,7 @@ impl SuspendedThread {
 impl Drop for SuspendedThread {
     fn drop(&mut self) {
         unsafe { Threading::ResumeThread(*self.0) };
+        undone(self.1, Change::Paused);
     }
 }
 
@@ -436,6 +442,7 @@ fn post_drag_on(
     let mut last = make_lparam(from.x, from.y);
     dispatch.admit()?;
     post(WM_MOUSEMOVE, 0, last)?;
+    note(target, Change::Pressed);
     post(down, flag as usize, last)?;
     let steps = steps.max(1);
     let result = (|| -> Result<()> {
@@ -454,6 +461,7 @@ fn post_drag_on(
         Ok(())
     })();
     post(up, 0, last)?;
+    undone(target, Change::Pressed);
     result
 }
 
@@ -799,6 +807,9 @@ fn send_click_synthesized_mods_impl(
         };
         let noactivate = (!activate).then(|| crate::input::NoActivateGuard::arm(target));
         if !activate {
+            if !was_topmost {
+                note(target, Change::Topmost);
+            }
             let _ = SetWindowPos(
                 target,
                 Some(HWND_TOPMOST),
@@ -838,6 +849,7 @@ fn send_click_synthesized_mods_impl(
         // poll GetKeyState (WPF, Chromium) observe the held state, then released
         // after the click loop below.
         let (mod_downs, mod_ups) = crate::input::keyboard::modifier_hold_inputs(modifiers);
+        let holding = Holding::begin();
         let mut sent_ok = true;
         if !mod_downs.is_empty() {
             let sent = SendInput(&mod_downs, std::mem::size_of::<INPUT>() as i32);
@@ -875,6 +887,7 @@ fn send_click_synthesized_mods_impl(
                 sent_ok = false;
             }
         }
+        drop(holding);
 
         // Let the target process mouse-up before any cursor or z-order restore.
         // Retained-mode frameworks establish capture/focus on mouse-down and can
@@ -895,6 +908,7 @@ fn send_click_synthesized_mods_impl(
                 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
             );
+            undone(target, Change::Topmost);
         }
         if !activate {
             if !prev_fg.0.is_null() && prev_fg != target {
@@ -1148,6 +1162,7 @@ fn send_drag_synthesized_impl(
                         0,
                         SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
                     );
+                    undone(target, Change::Topmost);
                 }
                 if !prev_fg.0.is_null() && prev_fg != target {
                     let _ = SetWindowPos(
@@ -1177,6 +1192,9 @@ fn send_drag_synthesized_impl(
             // SetForegroundWindow is lock-denied without UIAccess and isn't needed
             // for pointer input; NoActivateGuard keeps the press from activating it.
             let guard = crate::input::NoActivateGuard::arm(target);
+            if !was_topmost {
+                note(target, Change::Topmost);
+            }
             let _ = SetWindowPos(
                 target,
                 Some(HWND_TOPMOST),
@@ -1218,6 +1236,9 @@ fn send_drag_synthesized_impl(
                 || SendInput(&mod_ups, size) as usize == mod_ups.len()
                 || SendInput(&mod_ups, size) as usize == mod_ups.len()
         };
+
+        // Every way out from here lets go first.
+        let _holding = Holding::begin();
 
         // 0. Hold the modifiers before the press.
         if !mod_downs.is_empty() {

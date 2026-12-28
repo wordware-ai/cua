@@ -33,8 +33,10 @@
 //! a no-op for other hosts.
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+
+use crate::put_back::{note, undone, Change};
 
 /// RAII guard that disables a window on construction and restores its
 /// previous enabled-state on Drop. Always re-arms on Drop even if the
@@ -55,6 +57,9 @@ impl DisabledHwndGuard {
                 armed: false,
             };
         }
+        if unsafe { IsWindowEnabled(hwnd) }.as_bool() {
+            note(hwnd, Change::Disabled);
+        }
         // `EnableWindow` returns nonzero iff the window was *previously
         // disabled* — invert to get the "was enabled" state we want to
         // restore at Drop time.
@@ -72,6 +77,9 @@ impl Drop for DisabledHwndGuard {
         if self.armed {
             unsafe {
                 let _ = EnableWindow(self.hwnd, self.was_enabled);
+            }
+            if self.was_enabled {
+                undone(self.hwnd, Change::Disabled);
             }
         }
     }
@@ -132,7 +140,6 @@ impl HiddenChromiumGuard {
             found: Vec<HWND>,
         }
         fn consider(scan: &mut Scan, window: HWND) {
-            use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
             let mut buf = [0u16; 64];
             let n = unsafe { GetClassNameW(window, &mut buf) };
             if n <= 0 {
@@ -180,6 +187,7 @@ impl HiddenChromiumGuard {
             .map(|window| crate::input::NoActivateGuard::arm(*window))
             .collect();
         for window in &scan.found {
+            note(*window, Change::Disabled);
             unsafe {
                 let _ = EnableWindow(*window, false);
             }
@@ -197,6 +205,7 @@ impl Drop for HiddenChromiumGuard {
             unsafe {
                 let _ = EnableWindow(*window, true);
             }
+            undone(*window, Change::Disabled);
         }
     }
 }

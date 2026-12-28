@@ -109,6 +109,13 @@ fn visible_window_bounds(hwnd: HWND) -> Option<RectBounds> {
     raw_window_bounds(hwnd).filter(|&(_, _, w, h)| w >= 2 && h >= 2)
 }
 
+/// What a drag and drop shows beside the pointer. It comes with the Driver's own
+/// drag, and nothing else has changed.
+#[cfg(target_os = "windows")]
+fn is_drag_picture(hwnd: HWND) -> bool {
+    crate::input::delivery::read_class_name(hwnd.0 as u64) == "SysDragImage"
+}
+
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn changed(
     _: HWINEVENTHOOK,
@@ -157,6 +164,9 @@ unsafe extern "system" fn changed(
                 return;
             }
             if matches!(kind, EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW) {
+                if is_drag_picture(hwnd) {
+                    return;
+                }
                 let rect = visible_window_bounds(hwnd);
                 let mut state = filter_state().lock().unwrap_or_else(|p| p.into_inner());
                 if !state.record_open(id, rect) {

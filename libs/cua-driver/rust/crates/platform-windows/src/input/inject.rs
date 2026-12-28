@@ -62,6 +62,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PT_TOUCH, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL, WS_EX_NOACTIVATE,
 };
 
+use crate::put_back::{note, undone, Change};
+
 #[derive(Default)]
 struct ForegroundLockState {
     holders: usize,
@@ -279,9 +281,13 @@ impl NoActivateGuard {
             // and never take ownership of a bit already set by the application.
             let prev = GetWindowLongPtrW(root, GWL_EXSTYLE);
             if prev & want == 0 {
+                note(root, Change::NoActivate);
                 SetWindowLongPtrW(root, GWL_EXSTYLE, prev | want);
                 // Cross-process writes can be denied by UIPI.
                 guard.applied = GetWindowLongPtrW(root, GWL_EXSTYLE) & want != 0;
+                if !guard.applied {
+                    undone(root, Change::NoActivate);
+                }
             }
         }
         (guard, Desktop::Current)
@@ -308,6 +314,7 @@ impl Drop for NoActivateGuard {
                 // captured value can clobber unrelated style changes the app
                 // made while the background action was in flight.
                 SetWindowLongPtrW(root, GWL_EXSTYLE, current & !noactivate);
+                undone(root, Change::NoActivate);
             }
         }
     }

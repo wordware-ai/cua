@@ -190,6 +190,10 @@ impl PlatformMainHooks for Platform {
         {
             return Some(code);
         }
+        #[cfg(target_os = "windows")]
+        if let Some(code) = platform_windows::put_back::run_if_requested() {
+            return Some(code);
+        }
         None
     }
 
