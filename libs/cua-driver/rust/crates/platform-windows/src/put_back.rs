@@ -22,18 +22,21 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, TRUE, WPARAM};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
+};
 use windows::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_MOUSE,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, MOUSE_EVENT_FLAGS,
-    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
-    VK_SHIFT,
+    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetGUIThreadInfo, GetPropW, GetShellWindow, GetWindowLongPtrW,
-    GetWindowThreadProcessId, PostMessageW, RemovePropW, SendMessageW, SetPropW, SetWindowLongPtrW,
-    SetWindowPos, GUITHREADINFO, GWL_EXSTYLE, HWND_NOTOPMOST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, WM_CANCELMODE, WM_KEYDOWN, WS_EX_NOACTIVATE,
+    GetWindowThreadProcessId, PostMessageW, RemovePropW, SetPropW, SetWindowLongPtrW, SetWindowPos,
+    GUITHREADINFO, GWL_EXSTYLE, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    WM_CANCELMODE, WM_KEYDOWN, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
 };
 
 use crate::input::keyboard::{key_input, modifier_vk};
@@ -94,19 +97,20 @@ static BUTTONS: [(usize, VIRTUAL_KEY, MOUSE_EVENT_FLAGS); 3] = [
     (2, VK_RBUTTON, MOUSEEVENTF_RIGHTUP),
     (4, VK_MBUTTON, MOUSEEVENTF_MIDDLEUP),
 ];
-static KEYS: [(usize, VIRTUAL_KEY); 4] = [
-    (8, VK_LWIN),
-    (16, VK_MENU),
-    (32, VK_SHIFT),
-    (64, VK_CONTROL),
+/// With each key the one that goes down for it: the person may hold the other.
+static KEYS: [(usize, VIRTUAL_KEY, VIRTUAL_KEY); 4] = [
+    (8, VK_LWIN, VK_LWIN),
+    (16, VK_MENU, VK_LMENU),
+    (32, VK_SHIFT, VK_LSHIFT),
+    (64, VK_CONTROL, VK_LCONTROL),
 ];
 
 /// The bits of the button that `up` lets go of, and of these modifier keys.
 fn bits(up: MOUSE_EVENT_FLAGS, modifiers: &[&str]) -> usize {
     let button = BUTTONS.iter().filter(|(_, _, of)| *of == up);
     let keys = modifiers.iter().filter_map(|name| modifier_vk(name));
-    keys.flat_map(|key| KEYS.iter().filter(move |(_, of)| *of == key))
-        .map(|(bit, _)| bit)
+    keys.flat_map(|key| KEYS.iter().filter(move |(_, of, _)| *of == key))
+        .map(|(bit, _, _)| bit)
         .chain(button.map(|(bit, _, _)| bit))
         .fold(0, |all, bit| all | bit)
 }
@@ -118,31 +122,53 @@ pub(crate) fn holding() -> bool {
     HOLDING.load(Ordering::SeqCst)
 }
 
-/// The Driver may hold this button and these keys down until this goes. Noted
-/// on the desktop's own window: the one worked in can close meanwhile.
-pub(crate) struct Holding(Cell<bool>);
+/// What's noted as held down, on the desktop's own window: the one worked in can
+/// close meanwhile.
+fn held() -> usize {
+    unsafe { GetPropW(GetShellWindow(), HOLDS) }.0 as usize
+}
+
+fn note_held(held: usize) {
+    let desktop = unsafe { GetShellWindow() };
+    if held == 0 {
+        let _ = unsafe { RemovePropW(desktop, HOLDS) };
+        return;
+    }
+    let held = HANDLE(held as *mut c_void);
+    if let Err(error) = unsafe { SetPropW(desktop, HOLDS, Some(held)) } {
+        tracing::warn!("what is held down can't be noted: {error}");
+    }
+}
+
+/// The Driver may hold this button and these keys down until this goes.
+pub(crate) struct Holding {
+    held: usize,
+    let_go: Cell<bool>,
+}
 
 impl Holding {
     pub(crate) fn begin(up: MOUSE_EVENT_FLAGS, modifiers: &[&str]) -> Self {
         HOLDING.store(true, Ordering::SeqCst);
-        let held = HANDLE(bits(up, modifiers) as *mut c_void);
-        if let Err(error) = unsafe { SetPropW(GetShellWindow(), HOLDS, Some(held)) } {
-            tracing::warn!("what is held down can't be noted: {error}");
+        let bits = bits(up, modifiers);
+        // Beside what an action before this couldn't let go of.
+        note_held(held() | bits);
+        Self {
+            held: bits,
+            let_go: Cell::new(true),
         }
-        Self(Cell::new(true))
     }
 
     /// Windows didn't take it that something was let go: the note stays.
     pub(crate) fn stays(&self) {
-        self.0.set(false);
+        self.let_go.set(false);
     }
 }
 
 impl Drop for Holding {
     fn drop(&mut self) {
         HOLDING.store(false, Ordering::SeqCst);
-        if self.0.get() {
-            let _ = unsafe { RemovePropW(GetShellWindow(), HOLDS) };
+        if self.let_go.get() {
+            note_held(held() & !self.held);
         }
     }
 }
@@ -153,11 +179,8 @@ pub fn run_if_requested() -> Option<i32> {
     if std::env::args_os().nth(1).as_deref() != Some(OsStr::new(COMMAND)) {
         return None;
     }
-    let held = unsafe { GetPropW(GetShellWindow(), HOLDS) }.0 as usize;
-    let mut done_all = let_go(held);
-    if done_all && held != 0 {
-        let _ = unsafe { RemovePropW(GetShellWindow(), HOLDS) };
-    }
+    let still = let_go(held());
+    note_held(still);
     // A program that hangs answers nothing, and must not keep the others waiting.
     let (done, finished) = mpsc::channel();
     let changed: Vec<isize> = windows()
@@ -178,7 +201,7 @@ pub fn run_if_requested() -> Option<i32> {
             break;
         }
     }
-    done_all &= changed.iter().all(|window| noted(at(*window)) == 0);
+    let done_all = still == 0 && changed.iter().all(|window| noted(at(*window)) == 0);
     Some(i32::from(!done_all))
 }
 
@@ -208,6 +231,8 @@ fn windows() -> Vec<isize> {
 fn put_back(window: HWND) {
     let changes = noted(window);
     let was = |change: Change| changes & change as usize != 0;
+    let style = || unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
+    let noactivate = WS_EX_NOACTIVATE.0 as isize;
     unsafe {
         // First: the rest waits for that thread.
         if was(Change::Paused) {
@@ -219,23 +244,15 @@ fn put_back(window: HWND) {
                 let _ = CloseHandle(thread);
             }
         }
-        if was(Change::Topmost) {
-            let moved = SetWindowPos(
-                window,
-                Some(HWND_NOTOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
-            if moved.is_ok() {
-                undone(window, Change::Topmost);
-            }
+        // The gesture ends without what letting go would do. Posted, as the
+        // press was: it may not have come to that yet.
+        if was(Change::Pressed)
+            && PostMessageW(Some(window), WM_CANCELMODE, WPARAM(0), LPARAM(0)).is_ok()
+        {
+            undone(window, Change::Pressed);
         }
+        // The rest waits for a program that hangs.
         if was(Change::NoActivate) {
-            let style = || GetWindowLongPtrW(window, GWL_EXSTYLE);
-            let noactivate = WS_EX_NOACTIVATE.0 as isize;
             SetWindowLongPtrW(window, GWL_EXSTYLE, style() & !noactivate);
             if style() & noactivate == 0 {
                 undone(window, Change::NoActivate);
@@ -247,37 +264,72 @@ fn put_back(window: HWND) {
                 undone(window, Change::Disabled);
             }
         }
-        if was(Change::Pressed) {
-            // The gesture ends without what letting go would do.
-            SendMessageW(window, WM_CANCELMODE, None, None);
-            undone(window, Change::Pressed);
+        // After NoActivate, which writes the whole style anew.
+        if was(Change::Topmost) {
+            let _ = SetWindowPos(
+                window,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+            if style() & WS_EX_TOPMOST.0 as isize == 0 {
+                undone(window, Change::Topmost);
+            }
         }
     }
 }
 
-/// Lets go of what's noted and still down. False when some of it stays down:
-/// Windows takes no input while it shows a question of its own.
-fn let_go(held: usize) -> bool {
-    let down = |bit: usize, key: VIRTUAL_KEY| {
-        held & bit != 0 && unsafe { GetAsyncKeyState(key.0 as i32) } < 0
+/// Lets go of what's noted and still down, and says what stays. What came up is
+/// the person's again: pressed anew, it isn't let go.
+fn let_go(noted: usize) -> usize {
+    let down = |held: usize| {
+        let buttons = BUTTONS.iter().map(|(bit, key, _)| (bit, key));
+        let keys = KEYS.iter().map(|(bit, _, key)| (bit, key));
+        buttons
+            .chain(keys)
+            .filter(|(bit, _)| held & **bit != 0)
+            .filter(|(_, key)| unsafe { GetAsyncKeyState(key.0 as i32) } < 0)
+            .fold(0, |all, (bit, _)| all | bit)
     };
-    if BUTTONS.iter().any(|(bit, key, _)| down(*bit, *key)) {
+    let mut held = down(noted);
+    if BUTTONS.iter().any(|(bit, _, _)| held & bit != 0) {
         cancel_drop();
     }
     for _ in 0..20 {
-        let buttons = BUTTONS.iter().filter(|(bit, key, _)| down(*bit, *key));
-        let keys = KEYS.iter().filter(|(bit, key)| down(*bit, *key));
+        held = down(held);
+        if held == 0 {
+            break;
+        }
+        let buttons = BUTTONS.iter().filter(|(bit, _, _)| held & bit != 0);
+        let keys = KEYS.iter().filter(|(bit, _, _)| held & bit != 0);
         let ups: Vec<INPUT> = buttons
             .map(|(_, _, up)| button(*up))
-            .chain(keys.map(|(_, key)| key_input(*key, true)))
+            .chain(keys.map(|(_, key, _)| key_input(*key, true)))
             .collect();
-        if ups.is_empty() {
-            return true;
-        }
         unsafe { SendInput(&ups, std::mem::size_of::<INPUT>() as i32) };
         std::thread::sleep(Duration::from_millis(10));
     }
-    false
+    // While Windows shows its lock screen or a question of its own, it takes no
+    // input, and nothing reads as down.
+    if noted == 0 || sees_input() {
+        down(held)
+    } else {
+        noted
+    }
+}
+
+/// Whether what the person sees now is a desktop this program may look at.
+fn sees_input() -> bool {
+    match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+        Ok(desktop) => {
+            let _ = unsafe { CloseDesktop(desktop) };
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn button(flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -317,7 +369,7 @@ fn cancel_drop() {
     let Some((thread, drag)) = found else {
         return;
     };
-    let _ = unsafe {
+    let esc = || unsafe {
         PostMessageW(
             Some(drag),
             WM_KEYDOWN,
@@ -325,7 +377,11 @@ fn cancel_drop() {
             LPARAM(0x0001_0001),
         )
     };
-    wait(300, &mut || dragging(thread).is_none());
+    let mut told = false;
+    wait(300, &mut || {
+        told = told || esc().is_ok();
+        dragging(thread).is_none()
+    });
 }
 
 /// The window OLE holds the mouse with for as long as a thread drags something.
@@ -345,7 +401,7 @@ fn dragging(thread: u32) -> Option<HWND> {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, HWND_TOPMOST, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DestroyWindow, HWND_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     #[test]
@@ -354,7 +410,22 @@ mod tests {
         assert_eq!(bits(MOUSEEVENTF_RIGHTUP, &["Ctrl", "shift"]), 2 | 64 | 32);
         assert_eq!(bits(MOUSEEVENTF_MIDDLEUP, &["cmd", "alt", "none"]), 4 | 8 | 16);
         // Nothing noted, nothing to let go of, whoever holds what.
-        assert!(let_go(0));
+        assert_eq!(let_go(0), 0);
+    }
+
+    #[test]
+    fn what_stays_down_is_noted_until_that_is_let_go() {
+        let ends = |up, modifiers: &[&str], let_go: bool| {
+            let holding = Holding::begin(up, modifiers);
+            if !let_go {
+                holding.stays();
+            }
+            drop(holding);
+            held()
+        };
+        assert_eq!(ends(MOUSEEVENTF_LEFTUP, &["ctrl"], false), 1 | 64);
+        assert_eq!(ends(MOUSEEVENTF_RIGHTUP, &["ctrl"], true), 1);
+        assert_eq!(ends(MOUSEEVENTF_LEFTUP, &[], true), 0);
     }
 
     #[test]
