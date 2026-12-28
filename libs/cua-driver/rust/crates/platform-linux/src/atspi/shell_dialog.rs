@@ -46,6 +46,7 @@ const HELD: Duration = Duration::from_millis(400);
 
 /// From here on a key that is still down repeats, in GNOME unless the person set
 /// it shorter.
+#[cfg(feature = "portal-input")]
 const REPEATS: Duration = Duration::from_millis(500);
 
 /// How far apart two clicks in a row may go down. The desktop takes them for two
@@ -128,7 +129,14 @@ pub(crate) fn click_in_a_row(
     look_first: impl Fn() -> Result<()>,
     click: impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    clicks(count, gap, CLICKS_TRIED_FOR, look_first, quiet_within, click)
+    clicks(
+        count,
+        gap,
+        CLICKS_TRIED_FOR,
+        look_first,
+        quiet_within,
+        click,
+    )
 }
 
 fn clicks(
@@ -180,6 +188,7 @@ fn quiet_within(budget: Duration) -> Result<bool> {
 /// Errors when a key that went down at `down`, and up again since, may have
 /// repeated: a shell that stands still lets go of it late. It does so before it
 /// answers this, whatever it answers.
+#[cfg(feature = "portal-input")]
 pub(crate) fn refuse_if_repeated(down: Instant) -> Result<()> {
     let _ = quiet_within(LOOK_BUDGET);
     if down.elapsed() < REPEATS {
