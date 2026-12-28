@@ -236,7 +236,9 @@ pub(crate) fn refuse_if_repeated(down: Instant) -> Result<()> {
         asking = look(shell, LOOK_BUDGET, false);
     }
     if down.elapsed() >= REPEATS {
-        bail!("{shell} stood still while this key was down, so it may have gone out more than once");
+        bail!(
+            "{shell} stood still while this key was down, so it may have gone out more than once"
+        );
     }
     // One look can fail with nothing up.
     refuse_if(shell, Ok(asking.unwrap_or(false)))
@@ -504,10 +506,8 @@ type Node = (String, String);
 /// app that is not responding.
 async fn asks(bus: &zbus::Connection, name: &str) -> Result<bool> {
     const BUTTON: u32 = 43;
-    let (dialog, buttons) = futures_util::try_join!(
-        shows_a_dialog(bus, name),
-        showing(bus, name, &[BUTTON], 0),
-    )?;
+    let (dialog, buttons) =
+        futures_util::try_join!(shows_a_dialog(bus, name), showing(bus, name, &[BUTTON], 0),)?;
     if dialog {
         return Ok(true);
     }
@@ -817,7 +817,9 @@ mod tests {
     #[test]
     fn a_question_between_two_clicks_gets_none() {
         let (result, log) = clicked(2, CLICKS_TRIED_FOR, &[Ok(true), Err("asking")]);
-        assert!(result.unwrap_err().starts_with("asking; clicks that went out"));
+        assert!(result
+            .unwrap_err()
+            .starts_with("asking; clicks that went out"));
         assert_eq!(log, "?x?");
     }
 
