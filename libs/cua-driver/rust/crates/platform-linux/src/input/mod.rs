@@ -4457,10 +4457,13 @@ pub fn send_click_xtest_desktop_with_modifiers(
                 conn.xtest_fake_input(KEY_PRESS_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)
             })?;
         }
-        // Absolute pointer warp (MotionNotify, detail=0 => absolute) so the
-        // button events that follow are delivered at (x, y).
-        admitted(|| conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x as i16, y as i16, 0))?;
         let mut click = || -> Result<()> {
+            // Absolute pointer warp (MotionNotify, detail=0 => absolute) so the
+            // button events that follow are delivered at (x, y), wherever the
+            // person moved the mouse since the click before.
+            admitted(|| {
+                conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x as i16, y as i16, 0)
+            })?;
             let press = delivered.press(BUTTON_PRESS_EVENT, button, || {
                 conn.xtest_fake_input(BUTTON_PRESS_EVENT, button, 0, root, x as i16, y as i16, 0)
             })?;
@@ -4475,12 +4478,14 @@ pub fn send_click_xtest_desktop_with_modifiers(
         let count = u32::try_from(count.max(1)).unwrap_or(u32::MAX);
         let gap = Duration::from_millis(DOUBLE_CLICK_DELAY_MS);
         if button <= 3 {
-            return shell_dialog::click_in_a_row(
-                count,
-                gap,
-                shell_dialog::refuse_at_the_press,
-                click,
-            );
+            // Tried for longer, what the person types meanwhile would go with
+            // the modifiers.
+            let tried_for = if modifiers.is_empty() {
+                shell_dialog::CLICKS_TRIED_FOR
+            } else {
+                Duration::ZERO
+            };
+            return shell_dialog::click_in_a_row(count, gap, tried_for, click);
         }
         // Nothing is pressed with a wheel, which is buttons 4 to 7 here.
         for index in 0..count {

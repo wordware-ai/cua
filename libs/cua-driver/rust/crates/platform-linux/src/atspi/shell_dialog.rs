@@ -57,7 +57,7 @@ const IN_A_ROW: Duration = Duration::from_millis(350);
 const APART: Duration = Duration::from_millis(600);
 
 /// How long clicks in a row are tried for on a desktop that is slow.
-const CLICKS_TRIED_FOR: Duration = Duration::from_secs(5);
+pub(crate) const CLICKS_TRIED_FOR: Duration = Duration::from_secs(5);
 
 /// What the looks at one key add to the time a text may take. Most take a few
 /// milliseconds, but a shell that draws without a graphics card takes its time.
@@ -67,8 +67,8 @@ const LOOK_ALLOWANCE: Duration = Duration::from_millis(350);
 /// call says how far it got.
 const MOST_LOOKING: Duration = Duration::from_secs(120);
 
-/// The most such keys one text may have: each takes about 115 ms.
-const MOST_KEYS: usize = 900;
+/// The most such keys one text may have: each takes about 125 ms.
+const MOST_KEYS: usize = 800;
 
 /// Whether this desktop draws its own questions.
 pub(crate) fn draws_questions() -> bool {
@@ -81,13 +81,13 @@ pub(crate) fn refuse_while_asking() -> Result<()> {
     refuse_when(|shell| {
         let asked = Instant::now();
         // One look can fail with nothing up.
-        match look(shell, LOOK_BUDGET) {
+        match look(shell, LOOK_BUDGET, true) {
             Ok(false) if asked.elapsed() < ARRIVES => Ok(false),
             Ok(true) => Ok(true),
             // It was busy, maybe with putting up a question.
             _ => {
                 std::thread::sleep(ARRIVES);
-                look(shell, LOOK_BUDGET)
+                look(shell, LOOK_BUDGET, true)
             }
         }
     })
@@ -96,7 +96,7 @@ pub(crate) fn refuse_while_asking() -> Result<()> {
 /// [`refuse_while_asking`] while a key or a button is down, or about to be: one
 /// look, which takes no longer than `budget`.
 fn refuse_within(budget: Duration) -> Result<()> {
-    refuse_when(|shell| look(shell, budget))
+    refuse_when(|shell| look(shell, budget, true))
 }
 
 /// [`refuse_while_asking`] right before a button goes down, under [`key_down`].
@@ -118,83 +118,129 @@ fn refuse_if(shell: &str, asking: Result<bool>) -> Result<()> {
     }
 }
 
-/// Give `count` clicks in a row, `gap` apart. A question can come up between two,
-/// so `look_first` comes before the first and a look right before each other one.
-/// A shell that is busy may answer that so late that the desktop would take the
-/// click for one of its own, and a double click for two single ones. Then they
-/// are given once more, from the first.
+/// Give `count` clicks in a row, `gap` apart, with a look right before each: a
+/// question can come up between two. A shell that is busy may answer so late that
+/// the desktop would take the next one for a click of its own, and a double click
+/// for two single ones. Then they are given once more from the first, for as long
+/// as `tried_for`.
 pub(crate) fn click_in_a_row(
     count: u32,
     gap: Duration,
-    look_first: impl Fn() -> Result<()>,
+    tried_for: Duration,
     click: impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    clicks(
-        count,
-        gap,
-        CLICKS_TRIED_FOR,
-        look_first,
-        quiet_within,
-        click,
-    )
+    clicks(count, gap, tried_for, quiet_within, click)
 }
 
 fn clicks(
     count: u32,
     gap: Duration,
     tried_for: Duration,
-    look_first: impl Fn() -> Result<()>,
     quiet_within: impl Fn(Duration) -> Result<bool>,
     mut click: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     let until = Instant::now() + tried_for;
-    'again: loop {
-        look_first()?;
-        for index in 0..count {
-            if ending() {
-                bail!("the driver was stopped between two clicks");
-            }
-            let down = Instant::now();
-            click()?;
-            if index + 1 == count {
-                return Ok(());
-            }
-            crate::interaction::pause(gap);
-            let quiet = quiet_within(IN_A_ROW.saturating_sub(down.elapsed()))?;
-            if quiet && down.elapsed() <= IN_A_ROW {
-                continue;
-            }
-            if Instant::now() >= until {
-                bail!("the desktop is too slow for {count} clicks in a row: it would have taken them for clicks of their own, and what is there may have got some");
-            }
-            pause_until_ending(APART);
-            continue 'again;
+    let mut given = 0;
+    let mut click = || click().inspect(|()| given += 1);
+    let done = loop {
+        match one_row(count, gap, &quiet_within, &mut click) {
+            Ok(true) => return Ok(()),
+            Ok(false) if Instant::now() + APART < until => pause_until_ending(APART),
+            Ok(false) => break anyhow!("the desktop is too slow to click on: it didn't say in time whether it asks the person something"),
+            Err(error) => break error,
         }
-        return Ok(());
+    };
+    if given == 0 {
+        return Err(done);
     }
+    bail!("{done:#}; clicks that went out before that, each maybe on its own: {given}")
 }
 
-/// [`refuse_within`], or false when the shell didn't answer in `budget`.
+/// Give the clicks once, or as many as go near enough to each other.
+fn one_row(
+    count: u32,
+    gap: Duration,
+    quiet_within: impl Fn(Duration) -> Result<bool>,
+    mut click: impl FnMut() -> Result<()>,
+) -> Result<bool> {
+    let mut last: Option<Instant> = None;
+    for _ in 0..count {
+        if last.is_some() {
+            crate::interaction::pause(gap);
+        }
+        let left = last.map_or(HELD, |last| IN_A_ROW.saturating_sub(last.elapsed()));
+        if ending() {
+            bail!("the driver was stopped between two clicks");
+        }
+        if !quiet_within(left)? || last.is_some_and(|last| last.elapsed() > IN_A_ROW) {
+            return Ok(false);
+        }
+        let down = Instant::now();
+        click()?;
+        // The desktop can be slow to take it too. Given again now, two double
+        // clicks could go out.
+        if last.is_some_and(|last| last.elapsed() > IN_A_ROW + ARRIVES) {
+            bail!("the desktop was slow to take these clicks, maybe as clicks of their own");
+        }
+        last = Some(down);
+    }
+    Ok(true)
+}
+
+/// [`refuse_while_asking`], or false when the shell didn't answer in `budget`.
 fn quiet_within(budget: Duration) -> Result<bool> {
     let Some(shell) = session_shell() else {
         return Ok(true);
     };
-    match look(shell, budget) {
-        Err(error) if error.is::<NoAnswer>() => Ok(false),
-        asked => refuse_if(shell, asked).map(|()| true),
+    quiet_by(shell, budget, |left| look(shell, left, true))
+}
+
+fn quiet_by(
+    shell: &str,
+    budget: Duration,
+    look: impl Fn(Duration) -> Result<bool>,
+) -> Result<bool> {
+    let end = Instant::now() + budget;
+    let mut again = false;
+    loop {
+        let asked = Instant::now();
+        let asking = look(end.saturating_duration_since(asked));
+        if asking.as_ref().is_err_and(|error| error.is::<NoAnswer>()) {
+            return Ok(false);
+        }
+        // One look can fail with nothing up, and after a slow one the shell was
+        // busy, maybe with putting up a question.
+        let sure = asking
+            .as_ref()
+            .is_ok_and(|&up| up || asked.elapsed() < ARRIVES);
+        if sure || again {
+            return refuse_if(shell, asking).map(|()| true);
+        }
+        again = true;
+        std::thread::sleep(ARRIVES);
     }
 }
 
 /// Errors when a key that went down at `down`, and up again since, may have
-/// repeated: a shell that stands still lets go of it late. It does so before it
-/// answers this, whatever it answers.
+/// repeated: a shell that stands still lets go of it late. And when a question
+/// came up meanwhile, which would get what follows.
 #[cfg(feature = "portal-input")]
 pub(crate) fn refuse_if_repeated(down: Instant) -> Result<()> {
-    let _ = quiet_within(LOOK_BUDGET);
-    if down.elapsed() < REPEATS {
+    let Some(shell) = session_shell() else {
         return Ok(());
+    };
+    let asked = Instant::now();
+    let mut asking = look(shell, LOOK_BUDGET, false);
+    // A busy one may answer before it lets go of the key, but not twice.
+    if asked.elapsed() >= ARRIVES {
+        asking = look(shell, LOOK_BUDGET, false);
     }
-    bail!("the desktop stood still while this key was down, so it may have gone out more than once")
+    if down.elapsed() >= REPEATS {
+        bail!("{shell} stood still while this key was down, so it may have gone out more than once");
+    }
+    // One look can fail with nothing up.
+    refuse_if(shell, Ok(asking.unwrap_or(false)))
+        .map_err(|error| anyhow!("{error:#}; this key has gone out"))
 }
 
 /// Tap a key that could answer a question, once [`refuse_while_asking`] found
@@ -395,7 +441,8 @@ impl std::fmt::Display for NoAnswer {
 impl std::error::Error for NoAnswer {}
 
 /// Whether `shell` asks the person something, if it says so within `budget`.
-fn look(shell: &'static str, budget: Duration) -> Result<bool> {
+/// Unless `on_apps_too`, only in a dialog of its own, which takes it one answer.
+fn look(shell: &'static str, budget: Duration, on_apps_too: bool) -> Result<bool> {
     /// Its names on the accessibility bus, until one stops answering.
     static NAMES: Mutex<Vec<String>> = Mutex::const_new(Vec::new());
     runtime().block_on(async {
@@ -406,7 +453,12 @@ fn look(shell: &'static str, budget: Duration) -> Result<bool> {
                 *names = names_of(bus, shell).await?;
             }
             for name in names.clone() {
-                match asks(bus, &name).await {
+                let asks = if on_apps_too {
+                    asks(bus, &name).await
+                } else {
+                    shows_a_dialog(bus, &name).await
+                };
+                match asks {
                     Ok(false) => {}
                     Ok(true) => return Ok(true),
                     Err(error) => {
@@ -451,14 +503,12 @@ type Node = (String, String);
 /// Whether a shell shows a dialog or a password box, or asks whether to end an
 /// app that is not responding.
 async fn asks(bus: &zbus::Connection, name: &str) -> Result<bool> {
-    const DIALOG: u32 = 16;
-    const PASSWORD_TEXT: u32 = 40;
     const BUTTON: u32 = 43;
-    let (dialogs, buttons) = futures_util::try_join!(
-        showing(bus, name, &[DIALOG, PASSWORD_TEXT], 1),
+    let (dialog, buttons) = futures_util::try_join!(
+        shows_a_dialog(bus, name),
         showing(bus, name, &[BUTTON], 0),
     )?;
-    if !dialogs.is_empty() {
+    if dialog {
         return Ok(true);
     }
     let on_apps = try_join_all(buttons.iter().map(|button| async move {
@@ -469,6 +519,13 @@ async fn asks(bus: &zbus::Connection, name: &str) -> Result<bool> {
     }))
     .await?;
     Ok(on_apps.contains(&true))
+}
+
+async fn shows_a_dialog(bus: &zbus::Connection, name: &str) -> Result<bool> {
+    const DIALOG: u32 = 16;
+    const PASSWORD_TEXT: u32 = 40;
+    let found = showing(bus, name, &[DIALOG, PASSWORD_TEXT], 1).await?;
+    Ok(!found.is_empty())
 }
 
 /// `Collection.GetMatches` for what is on the screen in one of `roles`, however
@@ -679,62 +736,89 @@ mod tests {
         assert!(start.elapsed() < HELD * 2, "{:?}", start.elapsed());
     }
 
-    /// How many of `count` clicks went out, by when each try began, when the shell
-    /// answers the looks between them as `answers` says, and in time after that.
+    /// What happens for `count` clicks when the looks before them say `answers`,
+    /// and that nothing is up after that: each look a `?`, and each click an `x`.
     fn clicked(
         count: u32,
         tried_for: Duration,
         answers: &[Result<bool, &'static str>],
-    ) -> (Result<()>, Vec<u32>) {
+    ) -> (Result<(), String>, String) {
         let looks = Cell::new(0);
-        let tries = RefCell::new(Vec::new());
+        let log = RefCell::new(String::new());
         let result = clicks(
             count,
             Duration::from_millis(5),
             tried_for,
-            || {
-                tries.borrow_mut().push(0);
-                Ok(())
-            },
             |_| {
+                log.borrow_mut().push('?');
                 let answer = answers.get(looks.replace(looks.get() + 1));
                 answer.copied().unwrap_or(Ok(true)).map_err(|e| anyhow!(e))
             },
             || {
-                *tries.borrow_mut().last_mut().unwrap() += 1;
+                log.borrow_mut().push('x');
                 Ok(())
             },
         );
-        (result, tries.into_inner())
+        (result.map_err(|error| error.to_string()), log.into_inner())
     }
 
     #[test]
     fn clicks_that_would_come_too_far_apart_are_given_from_the_first_again() {
-        let (result, tries) = clicked(2, CLICKS_TRIED_FOR, &[]);
-        assert!(result.is_ok());
-        assert_eq!(tries, [2]);
+        let (result, log) = clicked(2, CLICKS_TRIED_FOR, &[]);
+        assert_eq!((result, log.as_str()), (Ok(()), "?x?x"));
 
         let start = Instant::now();
-        let (result, tries) = clicked(3, CLICKS_TRIED_FOR, &[Ok(true), Ok(false)]);
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(tries, [2, 3]);
+        let late = [Ok(true), Ok(true), Ok(false)];
+        let (result, log) = clicked(3, CLICKS_TRIED_FOR, &late);
+        assert_eq!((result, log.as_str()), (Ok(()), "?x?x??x?x?x"));
         assert!(start.elapsed() >= APART);
 
-        let (result, tries) = clicked(2, Duration::ZERO, &[Ok(false)]);
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("too slow for 2 clicks"), "{error}");
-        assert_eq!(tries, [1]);
+        // With a modifier held it isn't tried again.
+        let (result, log) = clicked(2, Duration::ZERO, &[Ok(true), Ok(false)]);
+        let error = result.unwrap_err();
+        assert!(error.contains("too slow"), "{error}");
+        assert!(error.ends_with("on its own: 1"), "{error}");
+        assert_eq!(log, "?x?");
+        let (result, log) = clicked(1, Duration::ZERO, &[Ok(false)]);
+        assert!(result.unwrap_err().ends_with("asks the person something"));
+        assert_eq!(log, "?");
+    }
+
+    #[test]
+    fn a_shell_that_was_busy_is_asked_once_more_before_a_click() {
+        // What the looks say one after another, the first after `slow`.
+        let quiet = |slow: Duration, answers: &[Result<bool, bool>]| {
+            let looks = Cell::new(0);
+            let quiet = quiet_by("gnome-shell", HELD, |_| {
+                let look = looks.replace(looks.get() + 1);
+                if look == 0 {
+                    std::thread::sleep(slow);
+                }
+                answers[look].map_err(|busy| {
+                    if busy {
+                        anyhow::Error::new(NoAnswer)
+                    } else {
+                        anyhow!("odd")
+                    }
+                })
+            });
+            (quiet.map_err(|error| error.to_string()), looks.get())
+        };
+        let nothing = Duration::ZERO;
+        assert_eq!(quiet(nothing, &[Ok(false)]), (Ok(true), 1));
+        assert_eq!(quiet(ARRIVES, &[Ok(false), Ok(false)]), (Ok(true), 2));
+        assert_eq!(quiet(ARRIVES, &[Ok(false), Err(true)]), (Ok(false), 2));
+        assert_eq!(quiet(nothing, &[Err(false), Ok(false)]), (Ok(true), 2));
+        let (asking, looks) = quiet(ARRIVES, &[Ok(false), Ok(true)]);
+        assert!(asking.unwrap_err().contains("asking the person"));
+        assert_eq!(looks, 2);
     }
 
     #[test]
     fn a_question_between_two_clicks_gets_none() {
-        let (result, tries) = clicked(2, CLICKS_TRIED_FOR, &[Err("asking")]);
-        assert_eq!(result.unwrap_err().to_string(), "asking");
-        assert_eq!(tries, [1]);
-        // One click alone needs no look but the first.
-        let (result, tries) = clicked(1, CLICKS_TRIED_FOR, &[Err("asking")]);
-        assert!(result.is_ok());
-        assert_eq!(tries, [1]);
+        let (result, log) = clicked(2, CLICKS_TRIED_FOR, &[Ok(true), Err("asking")]);
+        assert!(result.unwrap_err().starts_with("asking; clicks that went out"));
+        assert_eq!(log, "?x?");
     }
 
     /// Holds a key as a look does that waits for the desktop's answer.
@@ -774,7 +858,7 @@ mod tests {
         assert!(refuse_too_long(&"word ".repeat(MOST_KEYS)).is_ok());
         assert!(refuse_too_long(&"word\r\n".repeat(MOST_KEYS)).is_ok());
         let error = refuse_too_long(&"word ".repeat(MOST_KEYS + 1)).unwrap_err();
-        assert!(error.to_string().contains("at most 900"), "{error}");
+        assert!(error.to_string().contains("at most 800"), "{error}");
     }
 
     /// One accessible of a fake shell: its role, and the others by their number.
