@@ -99,6 +99,9 @@ mod hybrid_chromium;
 mod unfocused_text;
 
 #[cfg(target_os = "windows")]
+pub mod put_back;
+
+#[cfg(target_os = "windows")]
 pub mod win32;
 
 #[cfg(target_os = "windows")]

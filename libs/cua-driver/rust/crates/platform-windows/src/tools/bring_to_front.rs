@@ -76,12 +76,13 @@ impl Tool for BringToFrontTool {
         // Edge launch focus-steal recovery case.
         let outcome =
             tokio::task::spawn_blocking(move || -> Result<(u64, u64, bool, bool), String> {
+                use crate::put_back::{note, undone, Change};
                 use windows::Win32::Foundation::HWND;
                 use windows::Win32::Graphics::Dwm::DwmFlush;
                 use windows::Win32::UI::WindowsAndMessaging::{
-                    GetForegroundWindow, IsIconic, IsWindow, SetWindowPos, ShowWindowAsync,
-                    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                    SW_RESTORE,
+                    GetForegroundWindow, GetWindowLongPtrW, IsIconic, IsWindow, SetWindowPos,
+                    ShowWindowAsync, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
+                    SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, WS_EX_TOPMOST,
                 };
 
                 let target = HWND(hwnd as *mut _);
@@ -117,6 +118,10 @@ impl Tool for BringToFrontTool {
                 // denies focus. SWP_NOACTIVATE → no focus steal; SetWindowPos z-order
                 // is not gated by the foreground-lock / UIAccess. This is the same
                 // technique the delivery_mode:"foreground" pointer path uses.
+                let style = unsafe { GetWindowLongPtrW(target, GWL_EXSTYLE) } as u32;
+                if style & WS_EX_TOPMOST.0 == 0 {
+                    note(target, Change::Topmost);
+                }
                 let raised = unsafe {
                     let a = SetWindowPos(
                         target,
@@ -140,6 +145,7 @@ impl Tool for BringToFrontTool {
                     .is_ok();
                     a && b
                 };
+                undone(target, Change::Topmost);
 
                 // The caller explicitly requested a visible transition, so the
                 // shared foreground helper may claim the most-recent-input token.
