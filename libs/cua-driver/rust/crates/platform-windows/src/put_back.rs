@@ -408,7 +408,10 @@ mod tests {
     fn only_what_the_driver_holds_is_noted() {
         assert_eq!(bits(MOUSEEVENTF_LEFTUP, &[]), 1);
         assert_eq!(bits(MOUSEEVENTF_RIGHTUP, &["Ctrl", "shift"]), 2 | 64 | 32);
-        assert_eq!(bits(MOUSEEVENTF_MIDDLEUP, &["cmd", "alt", "none"]), 4 | 8 | 16);
+        assert_eq!(
+            bits(MOUSEEVENTF_MIDDLEUP, &["cmd", "alt", "none"]),
+            4 | 8 | 16
+        );
         // Nothing noted, nothing to let go of, whoever holds what.
         assert_eq!(let_go(0), 0);
     }
